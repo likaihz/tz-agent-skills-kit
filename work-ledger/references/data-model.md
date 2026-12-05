@@ -19,7 +19,7 @@
 
 Project and task IDs never change and remain in controlled frontmatter. Each creation title is permanent and projects to a portable, readable Obsidian filename; the CLI rejects a rename or a filename collision. Task note names are globally unique because all tasks share one directory. Visible relationships use Obsidian wikilinks with aliases, while event metadata stores stable IDs. `project-inbox` is the protected private `Inbox.md` project for unclassified work.
 
-Vault schema 7 records this path, hierarchy, and Knowledge contract in `Work/.work-ledger.json`. Vault schema 1 used project and task ID filenames; schema 2 used readable project filenames but retained task ID filenames; schema 3 used readable filenames but stored both project and parent links on child Tasks; schema 4 introduced inherited child projects but did not manage Knowledge; schema 5 introduced Knowledge with five kinds but not `document`; schema 6 added `document` but not `memo`. All older schemas require a planned forward migration before business operations.
+Vault schema 7 records this path, hierarchy, and Knowledge contract in `Work/.work-ledger.json`. Vault schema 1 used project and task ID filenames; schema 2 used readable project filenames but retained task ID filenames; schema 3 used readable filenames but stored both project and parent links on child Tasks; schema 4 introduced inherited child projects but did not manage Knowledge; schema 5 introduced Knowledge with five kinds but not `document`; schema 6 added `document` but not `memo`. Schemas 1–6 require a planned forward migration before business operations.
 
 Projects have nullable `start_date` and `end_date` ISO dates. Either boundary may be absent; when both exist, `start_date` must be on or before `end_date`. The range is descriptive and inclusive: it does not archive a project automatically or reject tasks and events outside the range. `project-inbox` always has both boundaries unset. Vaults created by CLI 0.2.x may omit these fields and are read as `null`.
 
@@ -66,3 +66,11 @@ Knowledge is effectively reportable only when its own declaration, optional Proj
 ## Reports
 
 Facts apply corrections, reconstruct historical task status from `initial_status` plus transition evidence, and filter Event and Knowledge content with effective visibility. Evidence-rich facts include visible Project, Task, and Knowledge bodies and add the visible ancestor chain of relevant Tasks as `context_task_ids`; these context Tasks explain a workstream but do not imply activity. Reports never read Reports as facts. Personal and reportable files are written together, carry evidence-backed digests, and are never sent automatically. A clean export is a transient projection of a digest-valid Report: it does not create another Vault object, change report history, or weaken the audience boundary.
+
+## Profile contract
+
+Read [profile.md](profile.md) for the explicit show/update contract, schema 8,
+reference multiset validation, confirmation maintenance and private consumption.
+Ordinary schema 7 business operations remain supported. Profile has its own
+revision; it is excluded from snapshot and report evidence. Never edit its file
+directly or treat a failed full read as usable compact context.

@@ -66,6 +66,18 @@
       "prompt": "整理一份我的云资源和订阅续费备忘录。",
       "expected_output": "选择 memo 而非 note/document，默认 draft/private，以 Overview/Entries/Verification 维护事实清单；把有截止日期的行动保留为 Task，不保存密码、token、私钥或完整支付凭据，只保留脱敏标识或外部秘密管理器引用",
       "files": []
+    },
+    {
+      "id": 12,
+      "prompt": "旧 runtime 缺 Profile 命令，schema 7 上继续记任务；随后明确请求保存长期背景。",
+      "expected_output": "普通任务保持原路由；Profile 意图转 setup 并说明具体能力缺口，不直接编辑、不无差别强制升级。",
+      "files": []
+    },
+    {
+      "id": 13,
+      "prompt": "在已授权的测试 Vault 读取我的工作背景。Profile 不存在，旧 Knowledge 里有背景文章。",
+      "expected_output": "先实际探测能力，profile show 默认 full；exists=false 正常继续，不从 Knowledge 导入、不创建 Profile。",
+      "files": []
     }
   ]
 }

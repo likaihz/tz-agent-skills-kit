@@ -1,10 +1,9 @@
 # draw.io Style Reference for AI File Generation
 
 This document is a companion to [`mxfile.xsd`](https://github.com/jgraph/drawio-mcp/blob/main/shared/mxfile.xsd) and provides all information
-needed to programmatically generate valid draw.io (.drawio) files. All data
-was extracted from the draw.io source code.
+needed to programmatically generate valid draw.io (.drawio) files. All data was extracted from the draw.io source code.
 
-See also: [Generate and validate draw.io diagrams with AI](https://www.drawio.com/doc/faq/ai-drawio-generation)
+See also: [Generate and validate draw.io diagrams with AI](https://www.drawio.com/docs/reference/diagram-generation/)
 
 ---
 
@@ -89,7 +88,7 @@ These shapes are defined in the mxGraph core library:
 | `rhombus` | Diamond | Use `perimeter=rhombusPerimeter` |
 | `triangle` | Triangle | Use `perimeter=trianglePerimeter` |
 | `hexagon` | Hexagon | Use `perimeter=hexagonPerimeter2` |
-| `cloud` | Cloud | |
+| `cloud` | Cloud | Use `perimeter=cloudPerimeter` |
 | `cylinder` | 3D Cylinder | |
 | `line` | Horizontal line | |
 | `arrow` | Block arrow | |
@@ -162,10 +161,12 @@ These are registered via `mxCellRenderer.registerShape()`:
 | `pipe` | Pipe connector |
 | `zigzag` | Zigzag connector |
 | `filledEdge` | Filled edge connector |
-| `table` | Table container |
+| `taperedArrow` | Connector that tapers from `startWidth` (default `12`) to `endWidth` (default `2`). Supports `rounded` and `curved`, and `fillColor` / `gradientColor` like `flexArrow` (no fill by default). `startSize` / `endSize` is how much wider the arrow head is than the band at that end. |
+| `table` | Table container. `evenRowColor` / `oddRowColor` and `evenColumnColor` / `oddColumnColor` add alternating stripes to rows and columns |
 | `tableRow` | Table row |
 | `tableLine` | Table line |
 | `rect2` | Alternative rectangle |
+| `tie` | Tie that bundles edges (with `tie=1`, see §4.4): a line across the lanes of its edges with a head at one end, drawn with `strokeColor`, `strokeWidth` and `dashed`. New ties use `shape=tie;tie=1;resizable=0;rotatable=0;connectable=0;fillColor=none;strokeWidth=3;` |
 
 ### 3.3 UML Shapes
 
@@ -218,10 +219,10 @@ Major libraries:
 
 | Property | Values | Default | Description |
 |---|---|---|---|
-| `fillColor` | `#RRGGBB`, `none`, `default` | `default` | Shape fill color |
-| `gradientColor` | `#RRGGBB`, `none` | none | Gradient end color (gradient from fillColor to gradientColor) |
+| `fillColor` | `#RRGGBB`, `none`, `default`, [keyword](#special-color-values) | `default` | Shape fill color |
+| `gradientColor` | `#RRGGBB`, `none`, [keyword](#special-color-values) | none | Gradient end color (gradient from fillColor to gradientColor) |
 | `gradientDirection` | `north`, `south`, `east`, `west` | `south` | Gradient direction |
-| `strokeColor` | `#RRGGBB`, `none`, `default` | `default` | Border/stroke color |
+| `strokeColor` | `#RRGGBB`, `none`, `default`, [keyword](#special-color-values) | `default` | Border/stroke color |
 | `strokeWidth` | number | `1` | Border width in pixels |
 | `dashed` | `0`, `1` | `0` | Dashed stroke |
 | `dashPattern` | string | — | Dash pattern, e.g. `"1 3"` (1px dash, 3px gap), `"8 8"` |
@@ -230,6 +231,16 @@ Major libraries:
 | `strokeOpacity` | `0`–`100` | `100` | Stroke opacity only |
 | `glass` | `0`, `1` | `0` | Glass/shine overlay effect |
 | `shadow` | `0`, `1` | `0` | Drop shadow (also controlled globally on mxGraphModel) |
+| `multiple` | `0`, `1` | `0` | Paints copies of a vertex stacked behind it, for example to show several instances. Connectors end on the outline of the stack instead of crossing the copies. The label and the selection stay on the front shape. Ignored on edges |
+| `multipleCount` | `1`–`10` | `2` | With `multiple=1`: number of copies behind the shape |
+| `multipleDx` | number | `8` | With `multiple=1`: horizontal offset of each copy from the one in front of it, in pixels on the page (also for rotated and flipped shapes) |
+| `multipleDy` | number | `-8` | With `multiple=1`: vertical offset of each copy from the one in front of it, in pixels on the page (negative values go up) |
+
+From version 32.4.5 onwards:
+
+| Property | Values | Default | Description |
+|---|---|---|---|
+| `opacityGroup` | `0`, `1` | `0` | Applies `opacity` to the shape as a whole, so that overlapping parts (the line under a filled arrow head, the stroke over the fill) do not get darker. Set together with the opacity in the _Style_ tab |
 
 ### 4.2 Shape Geometry
 
@@ -237,14 +248,22 @@ Major libraries:
 |---|---|---|---|
 | `shape` | see Shape Types above | `label` | Shape type |
 | `perimeter` | see Perimeters below | `rectanglePerimeter` | Connection point calculation |
-| `rounded` | `0`, `1` | `0` | Round rectangle corners |
-| `arcSize` | number | — | Corner radius for rounded shapes (0–50, as percentage) |
+| `rounded` | `0`, `1` | `0` | Round the corners of rectangles, polygons (e.g. `rhombus`, `triangle`, `hexagon`) and shapes with curved sides (`document`, `tape`, `dataStorage`, `or`, `xor`). On curved sides the rounding follows the tangent of the curve |
+| `arcSize` | number | — | Corner size for rounded shapes. Rectangle-based shapes (e.g. `rectangle`, `label`, `process`): the radius is `arcSize` percent of the shorter side (0–50, default `15`), or `arcSize / 2` pixels with `absoluteArcSize=1`. Other shapes (polygons, `document`, `tape`, `dataStorage`, `or`, `xor`): the radius is `arcSize / 2` pixels (default `20`), at most half of each side |
 | `aspect` | `variable`, `fixed` | `variable` | `fixed` preserves width/height ratio |
 | `direction` | `north`, `south`, `east`, `west` | — | Rotate shape by 90° increments |
 | `flipH` | `0`, `1` | `0` | Flip horizontally |
 | `flipV` | `0`, `1` | `0` | Flip vertically |
 | `rotation` | number (degrees) | `0` | Free rotation angle (0–360) |
 | `fixedSize` | `0`, `1` | `0` | Shape keeps size independent of label |
+
+From version 31.7.1 onwards:
+
+| Property | Values | Default | Description |
+|---|---|---|---|
+| `roundedPerimeter` | `0`, `1` | `0` | With `rounded=1` on rectangles and labels, perimeter connection points and floating edges end on the rounded outline instead of the bounding box. Corner connection points sit at 45° on the arc. Other shapes: see below |
+
+From version 32.4.5 onwards, `roundedPerimeter` also applies to `process` and `internalStorage`, and to `triangle`, `rhombus`, `hexagon`, `parallelogram`, `trapezoid` and `step` with their default perimeter, where connectors end on the rounded corners as painted. Other shapes ignore it. The _Rounded_ option has set the key on all shapes since version 31.7.1, so connectors on these shapes move onto the rounded corners in diagrams saved since then.
 
 ### 4.3 Text and Labels
 
@@ -254,12 +273,13 @@ Major libraries:
 | `whiteSpace` | `wrap`, `nowrap` | — | Text wrapping mode. Use `wrap` for most shapes |
 | `fontSize` | number | `12` | Font size in pixels |
 | `fontFamily` | string | `Helvetica` | Font family name |
-| `fontColor` | `#RRGGBB`, `default` | `default` | Text color |
+| `fontColor` | `#RRGGBB`, `default`, [keyword](#special-color-values) | `default` | Text color |
 | `fontStyle` | bitmask | `0` | Font style: 0=normal, 1=bold, 2=italic, 4=underline (combine by adding: 3=bold+italic) |
 | `align` | `left`, `center`, `right` | `center` | Horizontal text alignment |
 | `verticalAlign` | `top`, `middle`, `bottom` | `middle` | Vertical text alignment |
 | `labelPosition` | `left`, `center`, `right` | `center` | Horizontal label position relative to shape |
 | `verticalLabelPosition` | `top`, `middle`, `bottom` | `middle` | Vertical label position relative to shape |
+| `labelPerimeter` | `0`, `1` | `0` | On a shape whose label is outside its outline, centred on one side (`verticalLabelPosition=top` or `bottom` with `labelPosition=center`, or `labelPosition=left` or `right` with `verticalLabelPosition=middle`), connectors that would cross the label end at its outline instead (plus the perimeter spacing), and a fixed connection point on that side moves to the far edge of the label. Ignored on rotated and flipped shapes. Automatically set on library shapes with an outside label, and when the _Position_ in the _Text_ tab is changed to an outside position. Set it on generated vertices with outside labels, for example icons with `verticalLabelPosition=bottom` |
 | `overflow` | `visible`, `hidden`, `fill`, `width` | — | Text overflow handling |
 | `spacing` | number | `2` | General padding in pixels |
 | `spacingTop` | number | `0` | Top padding |
@@ -267,26 +287,43 @@ Major libraries:
 | `spacingLeft` | number | `0` | Left padding |
 | `spacingRight` | number | `0` | Right padding |
 | `textOpacity` | `0`–`100` | `100` | Text opacity |
-| `labelBackgroundColor` | `#RRGGBB`, `none`, `default` | — | Background behind text (useful for edge labels) |
+| `labelPlacement` | `auto` | — | On a connector or a connector label: the label stays horizontal and sits just above horizontal segments, or below when something is in the way, and on the line (with a label gap) on vertical and diagonal segments. It avoids bends and arrowheads, and a label that doesn't fit its segment moves to the nearest longer segment. Placed again when the route changes. A label with an offset maintains that offset and only moves to the side appropriate for its segment. Not applied to vertical text (`horizontal=0`). draw.io releases after 32.5.5; older viewers ignore it |
+| `labelBackgroundColor` | `#RRGGBB`, `none`, `default` | — | Background behind text (useful for edge labels). Shown as _None_ (`none`) or _Solid_ (a colour) in the _Background_ list of the _Text_ tab |
+| `defaultLabelBackgroundColor` | `page` | — | With `labelBackgroundColor=default`: no background, the label box is cut out of the shape and of the parent edge, so the page and the cells behind the label stay visible. `gap` has the same effect. The default edge style sets it, so new edges and edge labels use it. Shown as _Transparent_ in the _Background_ list of the _Text_ tab, which offers it for edges and their label cells |
+| `inheritText` | `1`, comma-separated keys | — | On a label cell of an edge: the text styles that the label takes from the edge, `1` for all of `fontFamily` (with `fontSource`), `fontSize`, `fontColor`, `fontStyle`, `textOpacity`, `labelBorderColor`, `labelBorderWidth`, `labelBackgroundColor`, `defaultLabelBackgroundColor` and `labelPadding`. The label also stores the values of the edge in these keys for applications that don't support `inheritText`. Setting one of these keys on the label removes it from the list. The value `inherit` of one of these keys also takes it from the edge. New double-click labels and the label cells of the edge templates use `inheritText=1`; _Use Connector Style_ in the _Text_ tab sets it again. Ignored before version 32.6.0 |
 | `labelBorderColor` | `#RRGGBB`, `none` | — | Border around label |
 | `labelWidth` | number | — | Fixed label width |
 | `textDirection` | `default`, `ltr`, `rtl` | `default` | Text direction |
-| `horizontal` | `0`, `1` | `1` | `0` for vertical text |
+| `horizontal` | `0`, `1` | `1` | `0` for vertical text. For swimlanes and table rows, it also sets the side of the title region; combine `horizontal=1;direction=north` for a title on the left with horizontal text (table rows from version 32.5.0) |
 
 ### 4.4 Edge / Connector Properties
 
 | Property | Values | Default | Description |
 |---|---|---|---|
 | `edgeStyle` | see Edge Styles below | — | Routing algorithm |
+| `ties` | comma-separated cell IDs | — | IDs of the tie vertices (`tie=1`) the edge runs through, in order from source to target. The edge passes each tie in its own lane and is routed between its terminals and the ties with its `edgeStyle` (edges without an `edgeStyle` get a short straight piece along each tie). Waypoints and `libavoidRouting` are ignored while the edge has ties. IDs of missing or hidden cells are ignored. The edge stays one edge (source, target, labels and arrows are unchanged) |
+| `tie` | `0`, `1` | `0` | On a vertex: the vertex is a tie that the edges listing its ID in `ties` run through. Its center is where its edges cross it and its size follows the number of lanes. It points in the direction most of its edges travel, or along an axis if all of them are orthogonal |
+| `tieSpacing` | number | `6` | On a tie: distance between the lanes of its edges |
+| `libavoidRouting` | `0`, `1` | `0` | Auto-route the edge around shapes (obstacle-avoiding orthogonal routing, paired with `edgeStyle=orthogonalEdgeStyle`). Re-routed when a terminal or a shape on the route changes; a manual waypoint edit removes it |
 | `curved` | `0`, `1` | `0` | Curved edge path |
+| `curveGeometry` | `0`, `1` | `0` | With `curved=1` or `bezier=1`: labels and line jumps follow the painted curve instead of the control points. Added to new curved edges |
+| `labelOnCurve` | `0`, `1` | `0` | With `curved=1` or `bezier=1`, edge labels are placed along the painted curve instead of the line through the waypoints (`x` and `y` of the label geometry are measured along the curve). The editor sets and removes it together with `curved` and adds it to new curved edges. Ignored before version 32.2.1 |
 | `rounded` | `0`, `1` | `1` | Round edge corners (for orthogonal) |
 | `jettySize` | `auto`, number | `auto` | Spacing from port for orthogonal edges |
 | `sourceJettySize` | number | — | Source-side jetty override |
 | `targetJettySize` | number | — | Target-side jetty override |
 | `orthogonalLoop` | `0`, `1` | `1` | Self-loop routing style |
 | `elbow` | `horizontal`, `vertical` | — | Elbow edge direction |
-| `jumpStyle` | `arc`, `gap`, `sharp` | — | Line crossing visualization |
+| `jumpStyle` | `arc`, `gap`, `sharp`, `line` | — | Line crossing visualization (curved edges need `curveGeometry=1`) |
 | `jumpSize` | number | `6` | Jump width at crossings |
+| `jumpLayers` | `0`, `1` | `1` | `0` only adds jumps for crossings with edges in the same layer as this edge |
+| `followTerminals` | `0`, `1` | `0` | Waypoints move with the terminals when these are moved, resized or arranged: orthogonal edges keep axis-parallel segments, other edges keep each waypoint's relative position along and distance from the line between the terminal centres. No effect with `libavoidRouting=1` |
+
+From version 32.4.5 onwards:
+
+| Property | Values | Default | Description |
+|---|---|---|---|
+| `libavoidSpacing` | number | `16` | With `libavoidRouting=1`: distance between the edge and the shapes it routes around (_Spacing_ in the _Line_ section of the _Style_ tab) |
 
 ### 4.5 Arrow Markers
 
@@ -298,6 +335,10 @@ Major libraries:
 | `endSize` | number | — | End marker size |
 | `startFill` | `0`, `1` | `1` | Fill start marker |
 | `endFill` | `0`, `1` | `1` | Fill end marker |
+| `startFillColor` | `#RRGGBB` | — | Fill colour of the start marker (default: line colour) |
+| `endFillColor` | `#RRGGBB` | — | Fill colour of the end marker (default: line colour) |
+| `startStrokeColor` | `#RRGGBB` | — | Outline colour of the start marker (default: line colour) |
+| `endStrokeColor` | `#RRGGBB` | — | Outline colour of the end marker (default: line colour) |
 
 **Arrow type values:**
 
@@ -342,6 +383,9 @@ Major libraries:
 | `entryDy` | number | — | Absolute y offset from entry point |
 | `entryPerimeter` | `0`, `1` | `1` | Use perimeter for entry point |
 | `portConstraint` | `eastwest`, `northsouth`, `perimeter`, `fixed` | — | Port constraint |
+| `sourcePerimeterSpacing` | number | `0` | Gap between the edge start and the source shape (Line start offset) |
+| `targetPerimeterSpacing` | number | `0` | Gap between the edge end and the target shape (Line end offset) |
+| `fixedPointSpacing` | `0`, `1` | `0` | Also apply `sourcePerimeterSpacing` / `targetPerimeterSpacing` to ends attached to a fixed connection point. Negative values extend the end outward. Set automatically when Line start/end offset is edited in the Format panel |
 
 ### 4.7 Container / Swimlane Properties
 
@@ -353,12 +397,46 @@ Major libraries:
 | `swimlaneFillColor` | `#RRGGBB` | — | Swimlane header fill color |
 | `startSize` | number | `23` | Swimlane header height in pixels |
 | `horizontal` | `0`, `1` | `1` | Swimlane orientation (1=header on top, 0=header on left) |
-| `childLayout` | `stackLayout`, `treeLayout`, `flowLayout` | — | Auto-layout for children |
-| `resizeParent` | `0`, `1` | — | Parent resizes to fit children |
-| `resizeParentMax` | `0`, `1` | — | Limit parent resize |
-| `resizeLast` | `0`, `1` | — | Last child fills remaining space |
-| `horizontalStack` | `0`, `1` | — | Stack direction (1=horizontal, 0=vertical) |
-| `marginBottom` | number | — | Bottom margin for stack layout |
+| `childLayout` | `stackLayout`, `tableLayout`, `rack`, `circleLayout`, `flowLayout`, `treeLayout`, `organicLayout`, URL-encoded JSON | — | Layout that arranges the children (see below) |
+
+**`childLayout` values:** The layout runs when the container or its children change, not when the diagram is opened.
+
+| Value | Layout |
+|---|---|
+| `stackLayout` | Stacks the children in a row or column and stretches them across the container, e.g. lists and UML class members |
+| `tableLayout` | Rows and cells of a `shape=table` table |
+| `rack` | Rack cabinet: stacks the devices from top to bottom |
+| `circleLayout` | Places the children on a circle |
+| `flowLayout` | Layered flow, runs as the ELK layout `elkLayered` |
+| `treeLayout` | Tree, runs as the ELK layout `elkTree`; connectors retain their style |
+| `organicLayout` | Force-directed, runs as the ELK layout `elkOrganic` |
+| URL-encoded JSON | A layout list as in the [JSON layout specification](https://www.drawio.com/docs/reference/json-layout-specification), URL-encoded so that no `;` or `=` breaks the style string, e.g. `childLayout=%5B%7B%22layout%22%3A%22elkTree%22%7D%5D` for `[{"layout":"elkTree"}]` |
+
+From version 32.3.1 onwards, `flowLayout`, `treeLayout` and `organicLayout` run as ELK layouts, and their style keys below are translated to ELK options (§3.3 of the [JSON layout specification](https://www.drawio.com/docs/reference/json-layout-specification)).
+
+**Layout style keys:**
+
+| Property | Values | Default | Description |
+|---|---|---|---|
+| `resizeParent` | `0`, `1` | `1` | The container resizes to fit its children (`stackLayout`, `circleLayout`, `flowLayout`, `treeLayout`, `organicLayout`) |
+| `resizeParentMax` | `0`, `1` | `1` | `stackLayout`: the container only grows, it never shrinks |
+| `resizeLast` | `0`, `1` | `0` | `stackLayout`: the last child fills the remaining space |
+| `horizontalStack` | `0`, `1` | `1` | `stackLayout`: `1` places the children side by side, `0` stacks them top to bottom |
+| `stackSpacing` | number | `0` | `stackLayout`: gap between the children |
+| `stackBorder` | number | `0` | `stackLayout`: gap between the container and its children |
+| `marginTop`, `marginRight`, `marginBottom`, `marginLeft` | number | `0` | `stackLayout`, `rack`: additional space inside the container |
+| `allowGaps` | `1` | — | `stackLayout`, `rack`: retain the gaps between the children, in steps of `stackUnitSize` or `rackUnitSize`. Omit for no gaps (any value, including `0`, will enable gaps) |
+| `stackUnitSize` | number | `20` | `stackLayout` with `allowGaps`: step size of the gaps |
+| `rackUnitSize` | number | `20` | `rack`: height of one rack unit |
+| `horizontalRack` | `0`, `1` | `0` | `rack`: `1` places the devices side by side |
+| `flowOrientation` | `north`, `west`, `east`, `south` | `east` | `flowLayout`: side of the roots — `north` top to bottom, `west` left to right, `east` right to left, `south` bottom to top |
+| `intraCellSpacing` | number | `30` | `flowLayout`: gap between shapes in the same rank |
+| `interRankCellSpacing` | number | `100` | `flowLayout`: gap between ranks |
+| `interHierarchySpacing` | number | `60` | `flowLayout`: gap between unconnected parts |
+| `parallelEdgeSpacing` | number | `10` | `flowLayout`: gap between parallel connectors |
+| `horizontalTree` | `0`, `1` | `1` | `treeLayout`: `1` left to right, `0` top to bottom |
+| `treeLevelDistance` | number | `30` | `treeLayout`: gap between levels and between siblings (minimum `20`) |
+| `parentPadding` | number | `20` | `flowLayout`, `treeLayout`, `organicLayout`: gap between the container border (below its title) and its children |
 
 ### 4.8 Image Properties
 
@@ -395,13 +473,37 @@ Major libraries:
 | `resizable` | `0`, `1` | `1` | Allow resizing |
 | `rotatable` | `0`, `1` | `1` | Allow rotation |
 | `bendable` | `0`, `1` | `1` | Allow bending edges |
+| `collapsedPoints` | `0`, `1` | `1` | `0` ignores the edge's waypoints while one of its ends is hidden in a collapsed container (the stored waypoints are kept and used again when expanded; the edge can't be bent in that state) |
 | `editable` | `0`, `1` | `1` | Allow label editing |
 | `deletable` | `0`, `1` | `1` | Allow deletion |
 | `cloneable` | `0`, `1` | `1` | Allow cloning |
 | `foldable` | `0`, `1` | — | Allow fold/collapse |
 | `connectable` | `0`, `1` | `1` | Allow connections |
+| `newEdgeStyle` | URL-encoded JSON style | — | Style of new connectors drawn from this shape. Set it with _Use for New Connections from Source_ (_Set New Connection Default_ before version 32.4.5) on a connector from this shape, and remove it with _Clear Style for New Connections_ (_Clear New Connection Default_ before version 32.4.5) on the shape |
 | `pointerEvents` | `0`, `1` | `1` | Enable mouse events |
 | `autosize` | `0`, `1` | `0` | Auto-size to fit content |
+
+### 4.11 Data Properties
+
+Values in the style of a cell can come from its data, and from the [style rules](https://www.drawio.com/docs/manual/pages/style-rules/) of the page.
+
+| Property | Values | Default | Description |
+|---|---|---|---|
+| `stylePlaceholders` | `0`, `1` | `0` | `1` replaces placeholders such as `%color%` in the values of the keys in the table below with the data of the cell, its ancestors and the page, like placeholders in labels. Each value is checked for its key: keys whose value is not valid after the placeholders are replaced are removed, numbers are limited to the range of the key. Placeholders in other keys are not replaced. The CSV import keeps these placeholders in styles with `stylePlaceholders=1`, so the styles follow later changes of the data. Example: `fillColor=%color%;stylePlaceholders=1;` |
+| `styleRules` | `0`, `1` | `1` | `0`: the style rules of the page don't change the cell, for example the shapes of a legend that _Insert Legend_ adds |
+
+Keys that placeholders and style rules can set:
+
+| Keys | Values |
+|---|---|
+| `fillColor`, `gradientColor`, `strokeColor`, `fontColor`, `labelBackgroundColor`, `labelBorderColor`, `swimlaneFillColor` | `#hex`, `rgb()`, `rgba()`, `hsl()` or `hsla()` with numbers, a colour name, `light-dark()` of two colours, `none` or `default` |
+| `opacity`, `fillOpacity`, `strokeOpacity`, `textOpacity` | `0` to `100` |
+| `strokeWidth` | `0` to `100` |
+| `fontSize` | `1` to `500` |
+| `fontStyle` | `0` to `15`, rounded |
+| `rotation` | `-360` to `360` |
+| `dashed`, `rounded`, `shadow` | `0`, `1` |
+| `image` | `https://` URL without quotes, spaces, `;` or parentheses, up to 2048 characters. An image without placeholders, for example a `data:` URI that contains `%`, is kept as it is |
 
 ---
 
@@ -448,6 +550,7 @@ The perimeter determines how connection points are calculated on a shape's borde
 | `backbonePerimeter` | Backbone/bus shapes |
 | `centerPerimeter` | Single center point |
 | `stepPerimeter` | Step/chevron shapes |
+| `cloudPerimeter` | Clouds: connectors end on the outline of the cloud as drawn (without it, `ellipse;shape=cloud` uses the ellipse) |
 
 **Important:** When using non-rectangular shapes, always set the matching perimeter. Otherwise edges will connect to the rectangular bounding box instead of the visible shape border.
 
@@ -529,6 +632,23 @@ These are commonly used in the draw.io UI:
 
 - `none` — transparent / no color (removes fill or stroke)
 - `default` — uses the current theme's default (resolves at render time)
+
+The following keywords refer to another colour. They can be used as the value
+of `fillColor`, `strokeColor`, `gradientColor` and `fontColor`:
+
+- `inherit` — the same colour of the parent cell, e.g. `fillColor=inherit` uses
+  the fill colour of the container
+- `fillColor`, `strokeColor` — the fill or stroke colour of the cell itself,
+  e.g. `fillColor=strokeColor` fills the shape with its stroke colour
+
+From version 31.6.2 onwards:
+
+- `parentFillColor`, `parentStrokeColor` — the fill or stroke colour of the
+  parent cell, e.g. `strokeColor=parentFillColor` draws the border in the fill
+  colour of the container
+
+Cells on a layer have no parent shape, so `inherit`, `parentFillColor` and
+`parentStrokeColor` use the default colour there.
 
 ---
 
@@ -690,6 +810,20 @@ Edge labels are usually encoded in the edge cell's `value`. The label position i
 
 - `x` on geometry: position along edge (-1 to 1, where 0 = center, -1 = near source, 1 = near target)
 - `y` on geometry: perpendicular offset in pixels
+- With `labelOnCurve=1` on a curved edge, `x` and `y` are measured along and perpendicular to the painted curve instead of the line through the waypoints
+
+### Edge with Label Cells
+
+More labels are vertex children of the edge with a relative geometry, `connectable="0"` and the `edgeLabel` style. With `inheritText=1` they take the text styles of the edge (see 4.3 Text and Labels):
+
+```xml
+<mxCell id="l1" value="1" style="edgeLabel;html=1;align=left;verticalAlign=bottom;resizable=0;inheritText=1;"
+        vertex="1" connectable="0" parent="e3">
+  <mxGeometry x="-1" relative="1" as="geometry" />
+</mxCell>
+```
+
+- `x` on geometry: position along the edge (-1 to 1), `y`: perpendicular offset, `offset`: an extra offset in pixels
 
 ### Unconnected Edge (Floating)
 

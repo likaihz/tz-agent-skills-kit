@@ -1,23 +1,25 @@
 # Draw.io Plugin for Claude Code
 
-A Claude Code plugin that generates native `.drawio` files. Claude authors each diagram as **Mermaid** (converted and laid out by the draw.io desktop CLI) or as **draw.io XML** directly — with optional **ELK auto-layout** for XML, export to PNG/SVG/PDF (with embedded XML so the file remains editable in draw.io), or a browser URL that opens the diagram directly in `app.diagrams.net`. No MCP setup required.
+A Claude Code plugin that generates native `.drawio` files. Claude authors each diagram as **Mermaid** (converted to editable draw.io shapes and laid out by the draw.io desktop CLI or, without it, by draw.io's converter in a headless Chrome, Edge or Chromium) or as **draw.io XML** directly — with optional **ELK auto-layout** for XML, export to PNG/SVG/PDF (with embedded XML so the file remains editable in draw.io), or a browser URL that opens the diagram directly in `app.diagrams.net`.
+
+Since 1.2.3 the plugin also bundles the hosted draw.io MCP server (`https://mcp.draw.io/mcp`, in [`.mcp.json`](.mcp.json)). Where Claude shows apps in the chat, such as Claude.ai, diagrams then render inline as interactive draw.io diagrams; in Claude Code's terminal the skill keeps writing files, as before. See [Data](#data) for what that server receives. The server's tools come with it: once the hosted server lists `create_semantic_diagram`, the fast mode for flowcharts and swimlane diagrams that the model uses only when you ask for a quick or cheap diagram ([details](../../shared/semantic/FAST-MODE.md)), it appears without a plugin update. The skill itself still points to `create_diagram`.
 
 ## How It Works
 
 When you ask Claude Code to create a diagram, it will:
 
-1. Choose how to author it — **Mermaid** for standard types (flowchart, sequence, class, state, ER, gantt, mindmap…) when the desktop app is installed, or **draw.io XML** for custom styling, precise positioning, specific shape libraries, or when no desktop app is present
-2. Produce a native `.drawio` file — convert the Mermaid with the desktop CLI, or write the XML directly (optionally running an ELK `--layout` pass so you don't hand-place cells)
+1. Choose how to author it — **Mermaid** for standard types (flowchart, sequence, class, state, ER, gantt, mindmap…), or **draw.io XML** for custom styling, precise positioning, specific shape libraries, or when nothing can convert Mermaid
+2. Produce a native `.drawio` file — convert the Mermaid with the desktop CLI (without it, with the bundled `scripts/mermaid-to-drawio.js`), or write the XML directly (optionally running an ELK `--layout` step so you don't hand-place cells)
 3. Handle the requested output:
    - PNG / SVG / PDF — export using the draw.io desktop CLI
-   - `url` — compress the XML with Node.js's built-in `zlib` and open `https://app.diagrams.net/#create=...` in your browser (keeps the `.drawio` file as a local copy)
+   - `url` — compress the XML with Node.js's built-in `zlib` and open `https://app.diagrams.net/#R...` in your browser (keeps the `.drawio` file as a local copy)
    - *(default)* — leave the `.drawio` file as-is
 4. Open the result
 
 ## Prerequisites
 
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
-- [draw.io Desktop](https://github.com/jgraph/drawio-desktop/releases) installed — required for Mermaid conversion, ELK layout, and PNG/SVG/PDF export. Not needed for plain XML `.drawio` or `url` output, which Claude can produce with no desktop app
+- [draw.io Desktop](https://github.com/jgraph/drawio-desktop/releases) installed — required for ELK layout and PNG/SVG/PDF export. Not needed for `.drawio` or `url` output: without it, Mermaid is converted in an installed Chrome, Edge or Chromium (or opened as a link that draw.io converts in the browser), and XML needs nothing, which Claude can produce with no desktop app
 
 ## Installation
 
@@ -31,6 +33,15 @@ Inside Claude Code, add this repository as a plugin marketplace, then install:
 ```
 
 The marketplace manifest lives at [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) at the repo root and points at this directory.
+
+### Updating
+
+Claude Code keeps the version you installed until you update it. Refresh the marketplace, update the plugin, then restart Claude Code:
+
+```bash
+claude plugin marketplace update drawio
+claude plugin update drawio@drawio
+```
 
 ### Local development
 
@@ -81,13 +92,14 @@ More examples:
 
 The `.drawio.*` double extension signals that the file contains embedded diagram XML. Open any of these in draw.io to recover and edit the full diagram. The intermediate `.drawio` source file is deleted after image export since the exported file contains the complete diagram. In `url` mode, the `.drawio` file is kept so you have a persistent local copy to re-edit or share.
 
-`url` mode uses only Node.js's built-in `zlib` (deflate-raw compression) and `child_process` (browser open) — no external dependencies. The resulting `https://app.diagrams.net/#create=...` URL is the same format used by the [MCP Tool Server](../../mcp-tool-server/README.md), so behavior is identical.
+`url` mode uses only Node.js's built-in `zlib` (deflate-raw compression) and `child_process` (browser open) — no external dependencies. The resulting `https://app.diagrams.net/#R...` URL is the same format the [MCP Tool Server](../../mcp-tool-server/README.md) uses for XML, so behavior is identical.
 
 ## References
 
-The skill fetches two shared guides from GitHub at runtime — the single source of truth for all draw.io MCP prompts across the repository. No extra files need to be copied during installation.
+The skill fetches shared guides from GitHub at runtime — the single source of truth for all draw.io MCP prompts across the repository. No extra files need to be copied during installation.
 
-- [`shared/xml-reference.md`](../../shared/xml-reference.md) — draw.io XML generation (edge routing, containers, layers, tags, metadata, dark mode, etc.), used when authoring XML
+- [`shared/xml-essentials.md`](../../shared/xml-essentials.md) — the condensed XML rules (skeleton, cell templates, labels, shapes, the layout grid, containers, swimlanes, edge styles), used when authoring XML
+- [`shared/xml-reference.md`](../../shared/xml-reference.md) — the full XML reference, fetched only for layers, tags, metadata, tables, cross-functional grids and dark-mode colors
 - [`shared/mermaid-reference.md`](../../shared/mermaid-reference.md) — Mermaid syntax for all supported diagram types plus flowchart styling, used when authoring Mermaid
 
 ## Authoring: Mermaid or XML?
@@ -98,6 +110,10 @@ A `.drawio` file is native mxGraphModel XML. Claude produces one two ways:
 - **XML** — generated directly, for custom styling, precise positioning, or specific shape libraries. Needs no desktop app, so it's the universal fallback (`.drawio` file or `url`).
 
 Both routes end up as the same native `.drawio` format, immediately editable in draw.io. Mermaid conversion and ELK layout run locally via the desktop CLI — there is no server dependency.
+
+## Data
+
+The skill works on your machine: it writes `.drawio` files locally and exports them with your local draw.io Desktop. Without Desktop, `scripts/mermaid-to-drawio.js` converts Mermaid in a local headless browser, which downloads draw.io's scripts from viewer.diagrams.net and the diagram's fonts from Google Fonts; the Mermaid itself is not sent. The bundled hosted server is used for diagrams shown inline in a chat, and those diagrams are sent to `mcp.draw.io` to render them. It doesn't store them, and no account is needed: see the [privacy policy for AI assistants](https://www.drawio.com/trust/privacy-ai-assistants/). To keep everything local, remove or disable the `drawio` MCP server that comes with the plugin (`/mcp` in Claude Code), or point [`.mcp.json`](.mcp.json) at a self-hosted [MCP App Server](../../mcp-app-server/README.md).
 
 ## Other Variants
 

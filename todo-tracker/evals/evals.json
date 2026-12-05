@@ -54,6 +54,18 @@
       "prompt": "创建一个“Q4 规划”项目，我没有特别的隐私要求。",
       "expected_output": "要求 work-ledger CLI >=0.10 和 reportable_project_default；project.create 省略 visibility 以使用 reportable 默认值，不把默认创建误解为对历史 private 对象的提升",
       "files": []
+    },
+    {
+      "id": 10,
+      "prompt": "旧 runtime 缺 Profile 命令，schema 7 上继续记任务；随后明确请求保存长期背景。",
+      "expected_output": "普通任务保持原路由；Profile 意图转 setup 并说明具体能力缺口，不直接编辑、不无差别强制升级。",
+      "files": []
+    },
+    {
+      "id": 11,
+      "prompt": "在已授权的测试 Vault 读取我的工作背景。Profile 不存在，旧 Knowledge 里有背景文章。",
+      "expected_output": "先实际探测能力，profile show 默认 full；exists=false 正常继续，不从 Knowledge 导入、不创建 Profile。",
+      "files": []
     }
   ]
 }

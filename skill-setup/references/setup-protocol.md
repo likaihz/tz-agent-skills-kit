@@ -120,7 +120,7 @@ Verify each declared outcome directly. For work-ledger, check at least:
 - `--version`, JSON `version`, and `capabilities` agree on the standalone product and version;
 - CLI is `>=0.11.0,<1.0.0`, protocol 1, and reports `features.reportable_project_default=true`, `features.knowledge_documents=true`, `features.knowledge_kind_document=true`, and `features.knowledge_kind_memo=true`;
 - capabilities contains commands `knowledge.list` and `knowledge.show` with that exact spelling;
-- a temporary initialization produces Vault schema 7, and the intended Vault is schema 7 before any business write;
+- a temporary initialization produces a supported schema 7/8 Vault, and the intended Vault satisfies the requested business outcome before any write;
 - CLI SemVer, protocol, commands, features, and schema satisfy catalog and the target setup reference;
 - the receipt executable is the executable that was probed;
 - Python is 3.11 or newer and Git is available;
@@ -162,3 +162,11 @@ Removal requires explicit user scope. Removing a runtime does not imply removing
 - Do not modify real application data before runtime verification.
 - Do not automatically merge, rebase, force-push, remove a working runtime, or delete old configuration.
 - Request authorization for privileged, system-wide, destructive, or externally consequential changes.
+
+## Work Ledger Profile outcome
+
+Merge only the explicitly requested Profile commands/features/schema contract
+from work-ledger's setup reference. Baseline runtime range remains unchanged.
+Record loaded Skill versions plus candidate artifact hash and actual entry point;
+verify temporary Vault reads and updates before switching a real instance. A
+schema 7 task-only outcome does not authorize migration to 8 or a new schedule.

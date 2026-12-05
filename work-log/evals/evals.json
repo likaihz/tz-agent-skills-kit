@@ -66,6 +66,18 @@
       "prompt": "今天做了什么？只查一下，不要记录新流水。",
       "expected_output": "使用 event list 配置今天本地时区的 inclusive --from 与 exclusive --to；需要详情时用 event show --id 和 effective view。不生成 operation_id，不提交 event.add 或 event.correct，不产生 Vault mutation",
       "files": []
+    },
+    {
+      "id": 12,
+      "prompt": "旧 runtime 缺 Profile 命令，schema 7 上继续记任务；随后明确请求保存长期背景。",
+      "expected_output": "普通任务保持原路由；Profile 意图转 setup 并说明具体能力缺口，不直接编辑、不无差别强制升级。",
+      "files": []
+    },
+    {
+      "id": 13,
+      "prompt": "在已授权的测试 Vault 读取我的工作背景。Profile 不存在，旧 Knowledge 里有背景文章。",
+      "expected_output": "先实际探测能力，profile show 默认 full；exists=false 正常继续，不从 Knowledge 导入、不创建 Profile。",
+      "files": []
     }
   ]
 }

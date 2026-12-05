@@ -9,7 +9,7 @@ description: Use when a user wants durable Knowledge for 调研、对比、技�
 
 ## Workflow
 
-1. Verify `work-ledger-cli` `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7, `features.knowledge_documents=true`, `features.knowledge_kind_document=true`, and `features.knowledge_kind_memo=true`. Route incompatibility through `skill-setup`; do not touch the Vault.
+1. Verify `work-ledger-cli` `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7 or compatible schema 8, `features.knowledge_documents=true`, `features.knowledge_kind_document=true`, and `features.knowledge_kind_memo=true`. Route incompatibility through `skill-setup`; do not touch the Vault.
 2. For update, archive, or restore, run `resolve --type knowledge --query <text>` before mutation; add `--status archived` when restoring. Accept only an ID or exact title/slug directly. Show fuzzy or ambiguous candidates and ask.
 3. Resolve the optional Project and every source Event. Inspect effective/audit content. Convert corrections to origin Event IDs. Keep compensated origins linked, surface `KNOWLEDGE_SOURCE_SUPPRESSED`, and let the user decide source changes.
 4. Ask only when source ambiguity changes document meaning. Otherwise choose deterministically and disclose it. Never silently choose meaningfully different candidates.
@@ -111,3 +111,12 @@ secrets manager.
 - Never fetch external material automatically; require explicit authorization.
 - Never invent sources, weaken visibility closure, or hide a suppressed-source warning.
 - Treat "archive this document into the knowledge base" as durable capture, not as a request for Knowledge status `archived`; archive the lifecycle only when the user means the document is retired.
+
+## Profile boundary
+
+Explicit personal background, duties, focus or Project-role maintenance routes to
+work-ledger Profile. Project specifications, reusable knowledge and asset/subscription
+memo lists remain Knowledge. Existing background Knowledge is preserved; never
+import it automatically. An explicitly authorized import uses imported provenance
+and does not manufacture confirmation. Ordinary Knowledge work remains compatible
+with schema 7; use schema 8 only with the corresponding runtime capability.

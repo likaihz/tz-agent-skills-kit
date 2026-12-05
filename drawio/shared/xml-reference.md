@@ -4,7 +4,7 @@ Detailed reference for styles, edge routing, containers, layers, tags, metadata,
 
 ## Reasoning budget (read this first)
 
-Your job is to declare the **logical structure** of the diagram — what nodes exist, what edges connect them, what labels they carry, what lane/container groups them. The edge router and the optional layout pass (`postLayout: "elk"`, see **Edge routing & layout passes**) handle routing and placement; you do **not** need to do layout math.
+Your job is to declare the **logical structure** of the diagram — what nodes exist, what edges connect them, what labels they carry, what lane/container groups them — and to put each node on a cell of the rigid grid below. The edge router and the optional layout pass (`routing: "libavoid"`, `postLayout: "elk"`, see **Edge routing & layout passes**) handle the wires and, when you use the layout pass, the placement; you do **not** need to do layout math beyond picking a grid cell.
 
 **Do NOT** in your reasoning:
 
@@ -29,7 +29,7 @@ Your job is to declare the **logical structure** of the diagram — what nodes e
 
 - Column x = `col_index * 180 + 40`  (col 0 = 40, col 1 = 220, col 2 = 400, …)
 - Row y = `row_index * 120 + 40`     (row 0 = 40, row 1 = 160, row 2 = 280, …)
-- Node size: rectangles `140×60`, diamonds `140×80`, circles `60×60`, documents `120×80`, cylinders `100×70`
+- Node size: rectangles `140×60`, diamonds `160×90`, circles `60×60`, documents `120×80`, cylinders `100×70`
 
 Pick a `(col, row)` for each node. Don't think about centers or exact gaps — the grid already spaces nodes apart, and slight misalignment is invisible in the result.
 
@@ -80,9 +80,9 @@ Pick a `(col, row)` for each node. Don't think about centers or exact gaps — t
 |----------|--------|---------|
 | `rounded=1` | 0 or 1 | Rounded corners |
 | `whiteSpace=wrap` | wrap | Text wrapping |
-| `fillColor=#dae8fc` | Hex color | Background color |
-| `strokeColor=#6c8ebf` | Hex color | Border color |
-| `fontColor=#333333` | Hex color | Text color |
+| `fillColor=#EEF4FF` | Hex color | Background color |
+| `strokeColor=#9DB8F2` | Hex color | Border color |
+| `fontColor=#1B1F24` | Hex color | Text color |
 | `shape=cylinder3` | shape name | Database cylinders |
 | `shape=mxgraph.flowchart.document` | shape name | Document shapes |
 | `ellipse` | style keyword | Circles/ovals |
@@ -96,6 +96,46 @@ Pick a `(col, row)` for each node. Don't think about centers or exact gaps — t
 | `pointerEvents=0` | 0 or 1 | Prevent container from capturing child connections |
 | `html=1` | 0 or 1 | Enable HTML rendering in labels (required for `<b>`, `<br>`, `<font>`, etc.) |
 | `shape=umlLifeline;perimeter=lifelinePerimeter;size=16` | shape | UML sequence diagram lifeline (size = header height) |
+
+## Look and feel
+
+Styles users ask for, and the keys that draw them. Apply a requested look to every cell it concerns (all shapes, all connectors), not only to the first few.
+
+| Request | Style keys |
+|---|---|
+| Rounded corners | `rounded=1` (`arcSize=10`…`50` for less or more rounding) |
+| Shadows | `shadow=1` on each shape |
+| Hand-drawn, sketch, napkin | `sketch=1;curveFitting=1;jiggle=2;` on shapes and connectors, plus the font `fontFamily=Architects Daughter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DArchitects%2BDaughter;` |
+| Hatched fill | `sketch=1;fillStyle=hachure;` (also `cross-hatch`, `dots`, `zigzag-line`, `solid`) |
+| Gradient | `gradientColor=#7ea6e0;gradientDirection=south;` (`north`, `east`, `west`) |
+| Glossy | `glass=1` |
+| Transparent | `opacity=50` (0–100; `fillOpacity`, `strokeOpacity`, `textOpacity` for one part) |
+| Font | `fontFamily=Inter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DInter;` for a Google font (the URL-encoded CSS link), or a system font such as `fontFamily=Helvetica`; `fontSize=14`; `fontStyle=1` bold, `2` italic, `4` underline, added together |
+| Outline | `strokeWidth=2`, `strokeColor=#hex`, `dashed=1;dashPattern=8 4;` |
+| Connector path | `edgeStyle=orthogonalEdgeStyle` right angles (`rounded=1` rounds the bends), `curved=1` curves, no `edgeStyle` straight lines |
+| Arrowheads | `endArrow=block` (`classic`, `open`, `oval`, `diamond`, `none`), `endFill=0` hollow, `startArrow=…` at the start too, `endSize=10` |
+| Crossing connectors | `jumpStyle=arc;jumpSize=10;` on the edges that cross others: a small bridge at each crossing (`gap`, `sharp`) |
+| Edge labels | `labelBackgroundColor=default;defaultLabelBackgroundColor=page` on every edge and edge label cell, so the line stops at the text, with the page showing behind it, as on new edges in draw.io (the MCP servers add it) |
+| Dark or colored page | `background="#0F172A"` on `mxGraphModel`, with `adaptiveColors="none"` so the colors stay as written in a dark host too; see the dark and blueprint themes below. Without a request, keep `adaptiveColors="auto"` and the usual colors: draw.io adapts them to dark mode itself |
+| Icon with its name below | `verticalLabelPosition=bottom;verticalAlign=top;` on the icon (48–64 px), with a free row below each row of icons. draw.io ends connectors that come from below at the name, not inside it, on shapes with `labelPerimeter=1` (the MCP servers add it) |
+
+### Color themes
+
+The role colors (blue steps, yellow decisions, green start and end, red errors) are the **calm** theme and the default. Calm also has orange `#FFF0E5` / `#F0B48A` for retries and waiting, purple `#F3EEFF` / `#B9A6F0` for data and storage, gray `#F2F4F7` / `#B8C0CC` for external systems, `#FFF9DB` / `#E9D58A` for notes, `#F7F8FA` / `#D5DAE1` for containers (white inside another one), and `fontColor=#1E7F3E` / `#C9302C` for yes / no edge labels. When the user asks for a look, apply one of these themes to every cell: steps, decisions, start/end, errors, connectors, the title. In other themes, containers and lanes take a tint of the step color paler than their nodes.
+
+| Theme (the user says…) | Page and font | Steps | Decisions | Start / end | Errors | Connectors |
+|---|---|---|---|---|---|---|
+| **Calm** (default) | `fontColor=#1B1F24` | `fillColor=#EEF4FF;strokeColor=#9DB8F2` | `#FFF6E0` / `#E8C36A` | `#E7F6EC` / `#8BCB9F` | `#FDECEC` / `#EBA3A3` | `strokeColor=#8A94A6;fontColor=#5A626E` |
+| **Classic** (draw.io's classic colors) | — | `#dae8fc` / `#6c8ebf` | `#fff2cc` / `#d6b656` | `#d5e8d4` / `#82b366` | `#f8cecc` / `#b85450` | default |
+| **Professional** (corporate, clean, business) | `fontFamily=Inter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DInter;fontColor=#0F172A`, `rounded=1;arcSize=12` | `#EFF6FF` / `#2563EB` | `#FFFFFF` / `#2563EB` | `fillColor=#1E3A8A;strokeColor=none;fontColor=#FFFFFF` | `#FEF2F2` / `#DC2626` | `strokeColor=#475569;strokeWidth=1.5;fontColor=#334155` |
+| **Minimal** (black and white, monochrome, print) | `fontFamily=Helvetica;fontColor=#111827`, square corners | `#FFFFFF` / `#111827` | `#F3F4F6` / `#111827` | `fillColor=#111827;fontColor=#FFFFFF` | `#FFFFFF` / `#111827`, `dashed=1` | `strokeColor=#111827` |
+| **Vivid** (colorful, bold, modern) | `fontFamily=Inter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DInter;fontStyle=1`, `rounded=1;arcSize=20` | `fillColor=#2563EB;strokeColor=none;fontColor=#FFFFFF` | `#F59E0B`, `fontColor=#1F2937` | `#16A34A`, white text | `#DC2626`, white text | `strokeColor=#334155;strokeWidth=2` |
+| **Dark** (dark mode, night) | `background="#0F172A"` and `adaptiveColors="none"` on `mxGraphModel`, `fontColor=#F1F5F9` everywhere | `#1E293B` / `#60A5FA` | `#1E293B` / `#FBBF24` | `#064E3B` / `#34D399` | `#450A0A` / `#F87171` | `strokeColor=#94A3B8;fontColor=#E2E8F0;labelBackgroundColor=#0F172A` |
+| **Blueprint** (technical, engineering) | `background="#1E3A5F"` and `adaptiveColors="none"`, `fontFamily=Courier New;fontColor=#E0F2FE`, square corners | `fillColor=none;strokeColor=#E0F2FE` | same as steps | same, `strokeWidth=2` | `strokeColor=#FCA5A5;fontColor=#FCA5A5` | `strokeColor=#E0F2FE;labelBackgroundColor=#1E3A5F` |
+| **Hand-drawn** (sketch, napkin, whiteboard) | `sketch=1;curveFitting=1;jiggle=2;fontFamily=Architects Daughter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DArchitects%2BDaughter` on every cell | calm colors | calm | calm | calm | the same sketch keys |
+| **Brand** (the user gives a color, e.g. #0055A4) | `fontColor=#1F2937` | a 10 % tint of the color (`#E6F0F8`) / the color | `#FFFFFF` / the color | the color, white text, no outline | `#FDECEC` / `#C62828` | `strokeColor=#4B5563` |
+
+Fill / stroke pairs are written `fill / stroke`. Keep one theme per diagram, and keep the theme when the user asks for other changes later.
 
 ## HTML labels
 
@@ -138,12 +178,28 @@ draw.io's built-in router is **basic**: it draws each edge as a straight line or
 | Style | Syntax | Best for |
 |-------|--------|---------|
 | **Orthogonal** | `edgeStyle=orthogonalEdgeStyle` | Flowcharts, architecture, network diagrams, BPMN — any diagram with right-angle connectors |
-| **Straight** | no `edgeStyle` | UML class/sequence diagrams, direct point-to-point connections. For sequence diagram messages use `endSize=6;startSize=6;` to keep arrowheads small |
+| **Straight** | no `edgeStyle` | Use case links, network cables, state transitions, direct point-to-point connections. For sequence diagram messages use `endSize=6;startSize=6;` to keep arrowheads small |
 | **Entity Relation** | `edgeStyle=entityRelationEdgeStyle` | ER diagrams — creates perpendicular stubs at both ends |
 | **Curved** | `curved=1` | Mind maps, informal diagrams |
 | **Elbow** | `edgeStyle=elbowEdgeStyle;elbow=vertical;` | Rarely needed — `orthogonalEdgeStyle` handles almost all cases; use this only for simple 1-bend linear flows |
 
-**Use a consistent edge style within each diagram.** Pick one based on diagram type and apply it to all edges: ER → `entityRelationEdgeStyle`; UML class → straight; mind maps → curved; flowcharts/architecture/network → `orthogonalEdgeStyle`.
+**Use the connector the diagram type calls for, the same for every edge of its kind:**
+
+| Diagram | Connector style |
+|---|---|
+| Flowchart, pipeline, swimlane/BPMN, decision tree, architecture, cloud, Kubernetes | `edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;` with the default arrow |
+| Org chart, family tree | `edgeStyle=orthogonalEdgeStyle;endArrow=none;html=1;` (no arrowheads) |
+| ER schema | `edgeStyle=entityRelationEdgeStyle;html=1;` with crow's-foot ends (`ERmandOne`, `ERmany`, …), from row to row |
+| UML class | `edgeStyle=orthogonalEdgeStyle;html=1;` with the UML end (hollow triangle, diamond, open arrow), multiplicities as edge child labels |
+| UML state | straight arrows: no `edgeStyle`, `endArrow=open;endSize=10;html=1;`, labelled with the event |
+| Use case | straight lines without arrows between actor and use case (`endArrow=none;html=1;`); `«include»`/`«extend»` as `dashed=1;endArrow=open;html=1;` |
+| Network | straight cable lines without arrows (`endArrow=none;html=1;`), `dashed=1` for wireless |
+| Mind map | `edgeStyle=entityRelationEdgeStyle;startArrow=none;endArrow=none;segment=10;curved=1;html=1;` |
+| Sequence | use Mermaid |
+
+Add `defaultLabelBackgroundColor=page` to every connector style, as draw.io does for new connectors, so a label cuts the line instead of sitting in a white box (the MCP servers add it when it is missing).
+
+Straight and curved lines are meant to stay that way: place their ends where the line between them is clear.
 
 **Useful edge style attributes** that apply regardless of routing:
 - `rounded=1` — rounded corners at bend points (recommended for orthogonal)
@@ -153,6 +209,11 @@ draw.io's built-in router is **basic**: it draws each edge as a straight line or
 - Edge labels: set `value` directly on the edge cell
 
 **Keep edge labels short and meaningful** — one to three words (`Yes`, `async`, `reads`). Drop labels that merely restate an obvious action (`call`, `register`); move longer explanations into node text or a small legend node.
+
+**Where edge labels go**, in every diagram type:
+- **Along the edge, where the meaning is:** in the middle for the relationship itself (an event, the data or protocol, a verb); near the start for the outcome of a decision or gateway on a long edge (`x="-0.6"` on the edge's `mxGeometry`); at an end for something about that end (multiplicity, role, cardinality, port), as an `edgeLabel` cell whose `parent` is the edge, with `x="-0.8"` or `x="0.8"` and an `offset` to one side (a name and a multiplicity on opposite sides).
+- **Across the line:** the text stays horizontal. On a horizontal line it sits just above the line; on a vertical or diagonal line it sits on the line, which breaks for the text (`labelBackgroundColor=default;defaultLabelBackgroundColor=page`). `labelPlacement=auto` on the edge makes draw.io choose by the segment under the label, also on bent edges; the MCP servers add it, the gap, and `verticalAlign=bottom` on straight horizontal edges for older viewers.
+- **Room:** a label never touches a shape, another label or another line. When it doesn't fit, shorten it or leave more room in the layout rather than shrinking the font.
 
 **Visual semantics — stay consistent, add a legend when mixing styles.** Within one diagram apply `dashed=1`, `strokeColor`, and `strokeWidth` consistently for one chosen meaning (e.g. dashed = optional / async / inferred relationship). Don't mix several dashed meanings without a small legend explaining them.
 
@@ -182,7 +243,7 @@ Set `parent="containerId"` on child cells. Children use **relative coordinates**
 ### Example: Architecture container with swimlane
 
 ```xml
-<mxCell id="svc1" value="User Service" style="swimlane;startSize=30;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" vertex="1" parent="1">
+<mxCell id="svc1" value="User Service" style="swimlane;startSize=30;fillColor=#F7F8FA;strokeColor=#D5DAE1;html=1;" vertex="1" parent="1">
   <mxGeometry x="100" y="100" width="300" height="200" as="geometry"/>
 </mxCell>
 <mxCell id="api1" value="REST API" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="svc1">
@@ -210,20 +271,20 @@ Use **flat swimlanes** at `parent="1"`, stacked vertically. One row of nodes per
 
 **Fixed values — do not compute or debate:**
 - Lane size: `x=0, y=lane_index*150, width=CANVAS_W, height=150`
-- Lane style: `swimlane;horizontal=0;startSize=110;fillColor=<pastel>;html=1;`
+- Lane style: `swimlane;horizontal=0;startSize=110;fillColor=<pastel>;strokeColor=#D5DAE1;html=1;`
 - Child nodes inside a lane: `parent="<lane_id>"`, `x = 120 + col*180`, `y = 45` (always 45), size 140×60 (or 140×80 for diamonds)
 - Cross-lane edges: `parent="1"` (not inside a lane)
 
-Pick `CANVAS_W = max_col * 180 + 300`. Choose lane colors from `#f5f5f5, #e8f4f8, #fff0e6, #e8f5e9, #fff9e6, #fce4ec` in that order.
+Pick `CANVAS_W = max_col * 180 + 300`. Choose lane colors from `#F7F8FA, #F6F9FF, #FFF7F2, #F3FAF5, #FFFAF0, #FEF6F6` in that order.
 
 ```xml
-<mxCell id="lane1" value="Customer" style="swimlane;horizontal=0;startSize=110;fillColor=#f5f5f5;html=1;" vertex="1" parent="1">
+<mxCell id="lane1" value="Customer" style="swimlane;horizontal=0;startSize=110;fillColor=#F7F8FA;strokeColor=#D5DAE1;html=1;" vertex="1" parent="1">
   <mxGeometry x="0" y="0" width="1800" height="150" as="geometry"/>
 </mxCell>
 <mxCell id="n1" value="Place Order" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="lane1">
   <mxGeometry x="120" y="45" width="140" height="60" as="geometry"/>
 </mxCell>
-<mxCell id="lane2" value="System" style="swimlane;horizontal=0;startSize=110;fillColor=#e8f4f8;html=1;" vertex="1" parent="1">
+<mxCell id="lane2" value="System" style="swimlane;horizontal=0;startSize=110;fillColor=#F6F9FF;strokeColor=#D5DAE1;html=1;" vertex="1" parent="1">
   <mxGeometry x="0" y="150" width="1800" height="150" as="geometry"/>
 </mxCell>
 <mxCell id="n2" value="Validate" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="lane2">
@@ -247,10 +308,10 @@ For diagrams with **nested groupings** — VPC → Availability Zone → EC2 ins
 - For industry-specific icons (AWS/Azure/GCP logos, Cisco equipment, etc.), call `search_shapes` to get the exact `style` string and substitute it into a regular vertex — the container structure stays the same.
 
 ```xml
-<mxCell id="vpc" value="VPC" style="swimlane;startSize=24;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" vertex="1" parent="1">
+<mxCell id="vpc" value="VPC" style="swimlane;startSize=24;fillColor=#F7F8FA;strokeColor=#D5DAE1;html=1;" vertex="1" parent="1">
   <mxGeometry x="0" y="0" width="720" height="360" as="geometry"/>
 </mxCell>
-<mxCell id="az1" value="AZ us-east-1a" style="swimlane;startSize=24;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" vertex="1" parent="vpc">
+<mxCell id="az1" value="AZ us-east-1a" style="swimlane;startSize=24;fillColor=#FFFFFF;strokeColor=#D5DAE1;html=1;" vertex="1" parent="vpc">
   <mxGeometry x="20" y="36" width="320" height="300" as="geometry"/>
 </mxCell>
 <mxCell id="web1" value="web-1" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="az1">
@@ -259,7 +320,7 @@ For diagrams with **nested groupings** — VPC → Availability Zone → EC2 ins
 <mxCell id="db1" value="db-1" style="shape=cylinder3;whiteSpace=wrap;html=1;" vertex="1" parent="az1">
   <mxGeometry x="180" y="40" width="100" height="70" as="geometry"/>
 </mxCell>
-<mxCell id="az2" value="AZ us-east-1b" style="swimlane;startSize=24;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" vertex="1" parent="vpc">
+<mxCell id="az2" value="AZ us-east-1b" style="swimlane;startSize=24;fillColor=#FFFFFF;strokeColor=#D5DAE1;html=1;" vertex="1" parent="vpc">
   <mxGeometry x="360" y="36" width="340" height="300" as="geometry"/>
 </mxCell>
 <mxCell id="web2" value="web-2" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="az2">
@@ -293,16 +354,16 @@ Cross-functional flowcharts show a process across **two axes at once** — actor
 <mxCell id="h0" style="text;html=1;" vertex="1" parent="r0">
   <mxGeometry width="140" height="40" as="geometry"/>
 </mxCell>
-<mxCell id="h1" value="Order" style="text;align=center;fontStyle=1;fillColor=#e8e8e8;" vertex="1" parent="r0">
+<mxCell id="h1" value="Order" style="text;align=center;fontStyle=1;fillColor=#F2F4F7;" vertex="1" parent="r0">
   <mxGeometry x="140" width="380" height="40" as="geometry"/>
 </mxCell>
-<mxCell id="h2" value="Fulfill" style="text;align=center;fontStyle=1;fillColor=#e8e8e8;" vertex="1" parent="r0">
+<mxCell id="h2" value="Fulfill" style="text;align=center;fontStyle=1;fillColor=#F2F4F7;" vertex="1" parent="r0">
   <mxGeometry x="520" width="380" height="40" as="geometry"/>
 </mxCell>
 <mxCell id="r1" style="shape=tableRow;horizontal=0;startSize=0;collapsible=0;" vertex="1" parent="tbl">
   <mxGeometry y="40" width="900" height="140" as="geometry"/>
 </mxCell>
-<mxCell id="a1" value="Customer" style="fillColor=#dae8fc;fontStyle=1;" vertex="1" parent="r1">
+<mxCell id="a1" value="Customer" style="fillColor=#EEF4FF;fontStyle=1;" vertex="1" parent="r1">
   <mxGeometry width="140" height="140" as="geometry"/>
 </mxCell>
 <mxCell id="c_cust_order" style="fillColor=none;" vertex="1" parent="r1">
@@ -317,7 +378,7 @@ Cross-functional flowcharts show a process across **two axes at once** — actor
 <mxCell id="r2" style="shape=tableRow;horizontal=0;startSize=0;collapsible=0;" vertex="1" parent="tbl">
   <mxGeometry y="180" width="900" height="140" as="geometry"/>
 </mxCell>
-<mxCell id="a2" value="System" style="fillColor=#d5e8d4;fontStyle=1;" vertex="1" parent="r2">
+<mxCell id="a2" value="System" style="fillColor=#E7F6EC;fontStyle=1;" vertex="1" parent="r2">
   <mxGeometry width="140" height="140" as="geometry"/>
 </mxCell>
 <mxCell id="c_sys_order" style="fillColor=none;" vertex="1" parent="r2">
@@ -440,7 +501,7 @@ Set `placeholders="1"` on the `<object>` to enable `%propertyName%` substitution
 draw.io supports automatic dark mode rendering. How colors behave depends on the property:
 
 - **`strokeColor`, `fillColor`, `fontColor`** default to `"default"`, which renders as black in light theme and white in dark theme. When no explicit color is set, colors adapt automatically.
-- **Explicit colors** (e.g. `fillColor=#DAE8FC`) specify the light-mode color. The dark-mode color is computed automatically by inverting the RGB values (blending toward the inverse at 93%) and rotating the hue by 180° (via `mxUtils.getInverseColor`).
+- **Explicit colors** (e.g. `fillColor=#EEF4FF`) specify the light-mode color. The dark-mode color is computed automatically by inverting the RGB values (blending toward the inverse at 93%) and rotating the hue by 180° (via `mxUtils.getInverseColor`).
 - **`light-dark()` function** — To specify both colors explicitly, use `light-dark(lightColor,darkColor)` in the style string, e.g. `fontColor=light-dark(#7EA6E0,#FF0000)`. The first argument is used in light mode, the second in dark mode.
 
 To enable dark mode color adaptation, the `mxGraphModel` element must include `adaptiveColors="auto"`.
@@ -449,30 +510,19 @@ When generating diagrams, you generally do not need to specify dark-mode colors 
 
 ## Edge routing & layout passes
 
-By default, edges are drawn by draw.io's **built-in router**, which is intentionally basic: each edge is a straight line or a simple right-angle path between its endpoints, with **no obstacle avoidance** — a connector runs straight through any shape lying between its `source` and `target`. Two **opt-in** passes upgrade this. Set them as fields on the same call that carries the diagram; the result you open, export or copy always reflects the finished pass.
+draw.io's built-in router draws each edge as a straight line or a simple right-angle path between its ends, with no obstacle avoidance: a connector runs through any shape that lies between its `source` and `target`. Two opt-in passes improve on it; set them as fields on the same call that carries the diagram:
 
-- **`routing: "libavoid"`** (XML only) — obstacle-avoiding orthogonal **edge routing**. Vertices stay exactly where you placed them; only the connectors are recomputed, so they run in clean right-angle segments that route *around* the boxes (and spread apart when parallel) instead of cutting across them. Use it for diagrams you laid out deliberately — architecture, network topology, deployment, swimlanes, UML, floor plans — where you want tidy wires without disturbing your layout.
-- **`postLayout: "elk"`** — a **full re-layout** (ELK `layered` flow). Vertices move from your positions to canonical hierarchical ones, and the edges are routed as part of that. Node sizes are kept exactly as you declare them, so a label still has to fit the box you gave it. Best for flowcharts, process/state diagrams, decision flows, pipelines, and other directional/hierarchical diagrams. (You should rarely hand-write these as XML — prefer Mermaid.) Flow **direction**: on XML set the optional `direction` field (`"vertical"` (default) / `"horizontal"`); on Mermaid it is read from the flowchart code (`flowchart TD/TB` vs `LR/RL`) and `direction` is ignored.
+- **`routing: "libavoid"`** (XML only): every vertex stays where you placed it, and the connectors are rerouted in right angles *around* the shapes, spread apart where they run in parallel. For layouts you placed deliberately: architecture, network topology, deployment, swimlanes, UML, floor plans.
+- **`postLayout: "elk"`**: a full layered re-layout. Vertices move to hierarchical positions and the edges are routed with them; node sizes stay as you declared them, so a label still has to fit its box. For flowcharts, process, state and decision flows and pipelines that you don't place yourself. On XML, `direction` sets the flow (`"vertical"`, the default, or `"horizontal"`); on Mermaid it comes from the code (`flowchart TD` or `LR`).
 
-The four combinations:
+**Use one or neither, not both** (ELK routes its own edges):
+- **Neither** when connected nodes sit in clear rows and columns with open space between them. The lightest choice for sparse layouts.
+- **`routing: "libavoid"`** when an edge would otherwise cross a shape in a layout you want to keep.
+- **`postLayout: "elk"`** for a canonical re-layout. Add `direction: "horizontal"` for left-to-right flow.
 
-| `postLayout` | `routing` | Result |
-|---|---|---|
-| — | — | basic built-in router (straight / simple right-angle, no obstacle avoidance); your positions kept |
-| — | `libavoid` | your positions kept; wires re-routed orthogonally *around* the shapes |
-| `elk` | — | ELK places the vertices **and** routes the edges (decent routing built in) |
-| `elk` | `libavoid` | rarely worth it — ELK already routes; only add `libavoid` if ELK's routing specifically comes out poor |
+**Mermaid:** complex flowcharts (about 20 nodes or more, 3 or more decisions, edges looping back, or 3 or more end points) need `postLayout: "elk"`, as the native layout gets cramped past that. Simple flowcharts and the other Mermaid types need none.
 
-**Pick ONE — they are essentially alternatives, not a stack:**
-- **Neither** — fine when connected nodes sit in clear rows/columns with open space between them, so the basic router's straight/right-angle lines won't cross another shape. Simplest and lightest; do this by default for sparse layouts.
-- **`routing: "libavoid"`** — keep your hand-placed layout but clean up the wires: use whenever an edge would otherwise cut across a box, or you want consistently clean orthogonal wires routed around shapes (architecture, network topology, deployment, UML, floor plans — anything densely connected).
-- **`postLayout: "elk"`** — when you want a canonical re-layout (vertices moved). ELK routes the edges itself as part of the layout, so **do not also set `routing`** — the combination is redundant in almost all cases. Add `direction: "horizontal"` for left-to-right flow.
-
-**When you are passing Mermaid instead of XML: see the `postLayout` parameter description for when to set it.** Complex Mermaid flowcharts (≥ ~20 nodes, ≥ 3 decision diamonds, feedback edges, or ≥ 3 endpoints) need `postLayout: "elk"` because the native parser's layout goes cramped or unbalanced past that threshold — the direction follows the flowchart code, so no `direction` is needed. Simple flowcharts and all non-flowchart Mermaid types (sequence, class, ER, sankey, …) need no `postLayout`.
-
-**When NOT to use (XML):**
-- The user has asked for specific positions (swim lanes with exact lanes, architecture diagrams with meaningful spatial arrangement).
-- The diagram relies on containers/grouping where spatial layout encodes information.
+**Don't re-lay out XML** when the user asked for specific positions, or when the placement carries meaning (lanes, containers, spatial grouping).
 
 ## Style reference
 

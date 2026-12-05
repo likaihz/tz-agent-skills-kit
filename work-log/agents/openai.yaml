@@ -1,4 +1,4 @@
 interface:
   display_name: "Work Log"
   short_description: "Record ideas, insights, and project-linked events"
-  default_prompt: "Use $work-log to classify and record this event without implicit Knowledge or Task changes."
+  default_prompt: "Use $work-log to record this event without implicit Task, Knowledge or Profile changes."

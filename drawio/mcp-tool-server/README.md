@@ -13,7 +13,9 @@ This package is part of the [drawio-mcp](https://github.com/jgraph/drawio-mcp) r
 - **Open XML diagrams**: Load native draw.io/mxGraph XML format
 - **Import CSV data**: Convert tabular data to diagrams (org charts, flowcharts, etc.)
 - **Render Mermaid.js**: Transform Mermaid syntax into editable draw.io diagrams
+- **Save diagram files**: Write a diagram as a new local `.drawio` file, and read or change one page of a file
 - **Customizable display**: Lightbox mode, dark mode, and more
+- **Live editor selection** (experimental, opt-in): the agent reads what you have selected in a draw.io editor, unsaved edits included
 
 ## Installation
 
@@ -95,7 +97,9 @@ Add to `.vscode/mcp.json` in your workspace (or run **MCP: Open User Configurati
 
 Then click **Start** above the server entry, **trust** the server when prompted, switch Copilot Chat to **Agent mode**, and make sure the drawio tools are enabled under **Configure Tools** (🔧) in the chat input.
 
-> **Note:** Use this stdio server for VS Code — it opens diagrams in the browser and works with any standard MCP client. The hosted `https://mcp.draw.io/mcp` endpoint is a different server that renders diagrams *inline* via the [MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps) protocol, which Copilot does not yet support. Other clients that use stdio (Windsurf, etc.) use the same config shape as above.
+Other clients that use stdio (Windsurf, etc.) use the same config shape as above.
+
+> **Tip:** VS Code 1.109 and later also supports the [MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps) extension, so the hosted [MCP App Server](../mcp-app-server) at `https://mcp.draw.io/mcp` works in Copilot Chat too, rendering diagrams *inline* in chat instead of opening a browser tab. To use it, replace `command` and `args` above with `"type": "http"` and `"url": "https://mcp.draw.io/mcp"`. Use this stdio server if you prefer diagrams to open in the full draw.io editor.
 
 ### Cursor
 
@@ -139,6 +143,16 @@ The tools are available on the next start; ask the agent to create a diagram and
 
 > **Tip:** OpenCode also loads the `drawio` *skill* (native `.drawio` files, PNG/SVG/PDF export) without any plugin wrapper — see the [plugins README](../plugins/README.md#opencode-no-plugin-needed).
 
+### Gemini CLI
+
+The repository is a Gemini CLI extension ([`gemini-extension.json`](../gemini-extension.json) at its root), which runs this server through `npx`:
+
+```bash
+gemini extensions install https://github.com/jgraph/drawio-mcp
+```
+
+`gemini mcp list` shows the server as `drawio`; ask for a diagram and it opens in the draw.io editor in your browser. `gemini extensions update drawio` picks up a changed manifest; the server itself is always the latest `@drawio/mcp`.
+
 ### Other MCP Clients
 
 Configure your MCP client to run the server via stdio:
@@ -165,6 +179,24 @@ To open diagrams in a self-hosted draw.io instance, set the `DRAWIO_BASE_URL` en
 }
 ```
 
+### Return the link without opening a browser
+
+Every `open_drawio_*` call opens the diagram in your default browser and returns its URL. Set `DRAWIO_BROWSER` to `off` to get only the URL. Use this for headless agents, CI and SSH sessions, where there is no browser or it would open on the wrong machine:
+
+```json
+{
+  "mcpServers": {
+    "drawio": {
+      "command": "npx",
+      "args": ["-y", "@drawio/mcp"],
+      "env": {
+        "DRAWIO_BROWSER": "off"
+      }
+    }
+  }
+}
+```
+
 ## Tools
 
 ### `open_drawio_xml`
@@ -180,7 +212,7 @@ Opens the draw.io editor with XML content.
 | `direction` | string | No | Flow direction for `postLayout`: `"vertical"` (default) or `"horizontal"` |
 | `routing` | string | No | `"libavoid"` reroutes connectors around shapes (obstacle-avoiding orthogonal routing) before opening, leaving positions untouched |
 
-Every diagram is normalized on the way through, the way the draw.io editor maintains its own model: edges are filed at the nearest common ancestor of their terminals (so you can keep writing `parent="1"` on every edge and containers still lay out correctly), an edge written without a geometry gets one (it would not render otherwise), and a container that would clip a child is grown to fit it. The same repairs the draw.io Desktop CLI applies with `--normalize`.
+Every diagram is repaired first: text around it is dropped (a leaked tool-call tag, a code fence), `<` and stray `&` in attribute values are escaped, and a layer written as its own parent is re-parented — the slips that broke 3% of LLM-written diagrams in tests. A layout or routing option the model wrote into the XML string by mistake is still applied. Then every diagram is normalized on the way through, the way the draw.io editor maintains its own model: edges are filed at the nearest common ancestor of their terminals (so you can keep writing `parent="1"` on every edge and containers still lay out correctly), an edge written without a geometry gets one (it would not render otherwise), and a container that would clip a child is grown to fit it. The same repairs the draw.io Desktop CLI applies with `--normalize`.
 
 `postLayout` and `routing` are alternatives: ELK places the vertices *and* routes the edges, libavoid only fixes the connectors of a layout you placed yourself. Both run on the server before the diagram is compressed into the URL; the diagram itself still never leaves your machine (it travels in the URL fragment). The ELK pass loads the `drawio-elk` bundle from the draw.io CDN on first use and caches it per user, so the first layout after an update pays a one-off download.
 
@@ -207,6 +239,14 @@ Opens the draw.io editor with a Mermaid.js diagram.
 
 `postLayout` costs nothing here: it selects the layout in the Mermaid source (a `config: { layout: elk }` frontmatter block) and draw.io applies it while converting the diagram — the same result as writing that frontmatter yourself.
 
+### `get_drawio_reference`
+
+Returns a full diagram generation reference: [`shared/mermaid-reference.md`](../shared/mermaid-reference.md), which the model reads before its first Mermaid diagram, or [`shared/xml-reference.md`](../shared/xml-reference.md), which `open_drawio_xml` only needs for layers, tags, metadata, tables, cross-functional grids and dark-mode colors — its description already carries the condensed [`shared/xml-essentials.md`](../shared/xml-essentials.md).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `format` | string | Yes | `"xml"` or `"mermaid"` |
+
 ### `search_shapes`
 
 Searches the draw.io shape library (~10,000 shapes: AWS, Azure, GCP, Cisco, Kubernetes, P&ID, electrical, BPMN, …) and returns matching shapes with ready-to-use style strings for `open_drawio_xml`. When the built-in libraries have no good match, results are supplemented from the draw.io icon service (brand logos and general-purpose concept icons, e.g. `react`, `slack`, `shopping cart`). Use only for diagrams needing industry-specific, branded, or pictorial icons — standard flowcharts, UML, ERD, and org charts don't need it.
@@ -215,6 +255,20 @@ Searches the draw.io shape library (~10,000 shapes: AWS, Azure, GCP, Cisco, Kube
 |-----------|------|----------|-------------|
 | `query` | string | Yes | Space-separated keywords (e.g. `aws lambda`, `cisco router`) |
 | `limit` | number | No | Max results (default: 10, max: 50) |
+
+### `create_drawio_file`
+
+Saves a diagram as a new local `.drawio` file instead of opening it, for diagrams that belong with your project (`docs/architecture.drawio`). The XML, the repairs and the `postLayout` / `routing` options are those of `open_drawio_xml`. Open the file in [draw.io Desktop](https://github.com/jgraph/drawio-desktop/releases), VS Code with the [Draw.io Integration](https://marketplace.visualstudio.com/items?itemName=hediet.vscode-drawio) extension or [app.diagrams.net](https://app.diagrams.net) (**File > Open from > Device**).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `path` | string | Yes | The new file: absolute, or relative to the folder the server runs in. Must end in `.drawio`; the folder must exist |
+| `content` | string | Yes | Draw.io XML: one `<mxGraphModel>` (one page) or an `<mxfile>` with one `<diagram>` per page |
+| `postLayout` | string | No | `"elk"`, as for `open_drawio_xml`. If the layout can't run, no file is written |
+| `direction` | string | No | Flow direction for `postLayout`: `"vertical"` (default) or `"horizontal"` |
+| `routing` | string | No | `"libavoid"`, as for `open_drawio_xml` |
+
+It never replaces an existing file; the agent changes one with `get_page` and `set_page`. Pages are saved uncompressed, as draw.io saves them, so the file diffs well in git (compressed pages in the content are written out as plain XML). XML that draw.io couldn't open is refused with the problem and its line, and no file is written.
 
 ### `list_pages` / `get_page` / `set_page`
 
@@ -226,11 +280,55 @@ Page-level access to a local multi-page `.drawio` file, so one page can be inspe
 | `get_page` | `path`, `page` | The page's `mxGraphModel` XML |
 | `set_page` | `path`, `page`, `content` | Replaces that page's content (a single `<mxGraphModel>` element); all other pages stay untouched |
 
+#### Diagrams in Google Drive, OneDrive, Dropbox, GitHub or GitLab
+
+These tools work on local files only. The server can't read your cloud storage, and a draw.io link always opens a new, untitled diagram, never a file you saved. A link that changed a saved file would let anyone who sends you a link rewrite your diagrams. To have the agent change a diagram in the cloud, go through the draw.io tab where you have it open:
+
+1. In draw.io, choose **Extras > Edit Diagram** (**Insert > Advanced > Edit Diagram** in the Simple and Minimal themes). Copy the XML of the current page and give it to the agent.
+2. Ask the agent to reply with the changed XML.
+3. Open **Edit Diagram** again, replace the XML with the agent's, and click **Apply**. draw.io saves the change to the same file, under the same link, like any other edit.
+
+This works one page at a time. Downloading the file, changing it with `set_page` and uploading it again also works, but a draw.io tab that has the file open can save over your upload.
+
+### `get_editor_selection` (experimental, opt-in)
+
+Lets you point at something in a diagram and ask the agent about it ("look at this", "which shape have I selected?"). The server serves a small page on `127.0.0.1` that embeds the draw.io editor; the tool reads the selection in that editor: the editor session, the page, and every selected cell with its id, type and current label, including edits you haven't saved to a file, the container it sits in, and for connectors their source and target. It is read-only and never falls back to a saved file: with nothing selected it returns an empty selection, and without an open editor page it says "editor session unavailable" and gives the link to open one.
+
+It is off unless you switch it on, and only then is the tool listed:
+
+```json
+{
+  "mcpServers": {
+    "drawio": {
+      "command": "npx",
+      "args": ["-y", "@drawio/mcp"],
+      "env": {
+        "DRAWIO_LIVE_EDITOR": "on"
+      }
+    }
+  }
+}
+```
+
+To try it:
+
+1. Ask the agent "which shape have I selected in draw.io?". With no editor open yet, it answers with the editor link, `http://127.0.0.1:<port>/#token=…` (the server also writes it to its log on start).
+2. Open the link, then **Open file…** to load a `.drawio` file, or draw in the empty diagram.
+3. Select one or more shapes or connectors and ask again. Change a label, click outside it to finish, keep the shape selected and ask once more: the answer has the new label although nothing was saved.
+4. **Download .drawio** (or Ctrl+S) saves the diagram as a file; the page doesn't write to the file you opened, and **Open file…** asks before another file replaces changes that weren't downloaded.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `session` | string | No | Editor session id from an earlier result; default: the editor tab you used last |
+
+The page listens on `127.0.0.1` only, on a free port (`DRAWIO_LIVE_EDITOR_PORT` fixes it), and its API needs the token in the link, which changes each time the server starts: after a restart the old tab says so within a few seconds; download the diagram there and open it in the new link. The editor itself comes from `embed.diagrams.net` (or from `DRAWIO_BASE_URL`, for a self-hosted draw.io, with `https://` or `http://` in front) and runs in your browser; the diagram goes only to the local server, and only when the agent asks for the selection. A label you are still typing isn't in the selection until you finish editing it.
+
 ## Example Prompts
 
 - "Use `open_drawio_mermaid` to create a sequence diagram showing OAuth2 authentication flow"
 - "Use `open_drawio_csv` to create an org chart: CEO → CTO, CFO; CTO → 3 Engineers"
 - "Use `open_drawio_xml` to create a detailed AWS architecture diagram with VPC, subnets, and security groups"
+- "Save the architecture of this project as `docs/architecture.drawio`"
 
 > **Tip:** Claude Desktop may have multiple ways to create diagrams. To ensure it uses the draw.io MCP, mention the tool name explicitly or add a system instruction:
 > *"Always use the draw.io MCP tools to create diagrams."*
@@ -239,11 +337,11 @@ Page-level access to a local multi-page `.drawio` file, so one page can be inspe
 
 1. The MCP server receives diagram content (XML, CSV, or Mermaid)
 2. Content is compressed using pako deflateRaw and encoded as base64
-3. A draw.io URL is generated with the `#create` hash parameter
+3. A draw.io URL is generated with the diagram in its hash: `#R` for XML, `#create=` for Mermaid and CSV, which draw.io converts in the browser
 4. The URL is returned to the LLM, which can present it to the user
 5. Opening the URL loads draw.io with the diagram ready to view/edit
 
-The `open_drawio_xml` tool description includes the full XML generation reference (edge routing, containers, layers, tags, metadata, dark mode, etc.) loaded from [`shared/xml-reference.md`](../shared/xml-reference.md) — the single source of truth for all draw.io MCP prompts. A `prepack` script bundles this file into the npm package so it works after `npm install`.
+The `open_drawio_xml` description carries the condensed XML rules from [`shared/xml-essentials.md`](../shared/xml-essentials.md) (~1.5k characters). The full XML generation reference (edge routing, containers, layers, tags, metadata, dark mode, etc.) in [`shared/xml-reference.md`](../shared/xml-reference.md), the single source of truth for all draw.io MCP prompts, and the Mermaid reference in [`shared/mermaid-reference.md`](../shared/mermaid-reference.md) are fetched with `get_drawio_reference`. That keeps every tool description short: clients like VS Code Copilot index tool descriptions, and a description carrying a whole reference is too long for them. A `prepack` script bundles the three files into the npm package so they work after `npm install`.
 
 ## Related Resources
 

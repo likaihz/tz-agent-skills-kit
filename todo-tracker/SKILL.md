@@ -61,3 +61,10 @@ Do not infer a state change without explicit status intent. Do not auto-complete
 Use transition compensation for an erroneous state change; do not rewrite its event. Keep the repair and any correct-task transition in one apply request when possible.
 
 Never promote an existing private object implicitly. Show a visibility preview and obtain explicit confirmation before submitting an exposure digest. The creation default for a new Project does not authorize changing historical objects.
+
+## Profile boundary
+
+“我的长期职责是…” as explicit background maintenance routes to work-ledger Profile;
+“记录一个任务…” stays here. Task frequency does not redefine responsibilities.
+Profile maintenance never changes Task state, dates or visibility, and ordinary
+Task work does not require enabling Profile or migrating schema 7.

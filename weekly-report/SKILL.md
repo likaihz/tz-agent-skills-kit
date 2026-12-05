@@ -15,7 +15,7 @@ For an existing report, require week and explicit audience; use `work-ledger rep
 
 ## Workflow
 
-1. Route through `work-ledger`; require CLI `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7, `rich_report_facts=true`, `knowledge_documents=true`, `knowledge_kind_document=true`, and `knowledge_kind_memo=true`. Use `skill-setup` before facts or writes when incompatible.
+1. Route through `work-ledger`; require CLI `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7 or compatible schema 8, `rich_report_facts=true`, `knowledge_documents=true`, `knowledge_kind_document=true`, and `knowledge_kind_memo=true`. Use `skill-setup` before facts or writes when incompatible.
 2. Determine the ISO week. Scheduled runs first call `report due` and process `missing`, `incomplete_pair`, and `stale_facts`; leave `modified` for user choice.
 3. Run `doctor` and stop the affected week on fatal data or transaction findings.
 4. Request personal and reportable facts independently. Never filter personal facts in the Agent to construct the reportable package.
@@ -45,3 +45,11 @@ For a copyable report, require CLI `>=0.11.0,<1.0.0`, `report.export`, and `clea
 ## Regeneration
 
 Use `latest` for current corrections and metadata; use `pinned` only to reproduce an explicitly requested source commit. For externally modified reports, ask whether to replace, save a candidate, or stop; never merge silently.
+
+## Profile privacy
+
+Do not read Profile automatically during report generation. Neither audience's
+facts package includes it. Only facts-package IDs provide evidence for progress,
+completion or reflections. Even explicitly authorized private perspective must
+not inject Profile information into reportable output or substitute for facts.
+Missing Profile is not a report blocker; schema 7 reports remain supported.

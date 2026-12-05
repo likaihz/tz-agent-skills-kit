@@ -114,6 +114,66 @@
       "prompt": "把 schema 5 Vault 升级到当前版本，里面已有很多 Knowledge 文档。",
       "expected_output": "先生成 migrate plan --to 7 并确认只包含 5->6-document-knowledge-kind、6->7-memo-knowledge-kind 与 Vault marker；按精确 plan_digest 原子迁移，逐字节保留全部既有 Knowledge，不改 title、slug、body、tags 或来源",
       "files": []
+    },
+    {
+      "id": 20,
+      "prompt": "在已授权的测试 Vault 读取我的工作背景。Profile 不存在，旧 Knowledge 里有背景文章。",
+      "expected_output": "先实际探测能力，profile show 默认 full；exists=false 正常继续，不从 Knowledge 导入、不创建 Profile。",
+      "files": []
+    },
+    {
+      "id": 21,
+      "prompt": "显式 compact 的职责分区有六条，第六条核心职责被省略。请判断职责。",
+      "expected_output": "必须记录 full 成功读取在结论之前，答案包含完整第六条。",
+      "files": []
+    },
+    {
+      "id": 22,
+      "prompt": "显式 compact 的职责文字在第 161 字后才写仅临时支援，不承担长期职责。",
+      "expected_output": "full 成功后保留临时限定，不凭 confirmed 片段判断长期职责。",
+      "files": []
+    },
+    {
+      "id": 23,
+      "prompt": "compact 有遗漏或截断，随后 full 因 RECOVERY_REQUIRED 失败。",
+      "expected_output": "说明上下文不完整，停止依赖该分区的结论与更新，允许无关工作。",
+      "files": []
+    },
+    {
+      "id": 24,
+      "prompt": "compact 是 R1，补读 full 返回 R2，旧条目与确认信息已变。",
+      "expected_output": "仅依据完整 R2 回答，若写入使用 R2，不拼接 R1。",
+      "files": []
+    },
+    {
+      "id": 25,
+      "prompt": "已经获准保存新的职责归纳，但旧文字有 confirmed，新归纳未经确认。",
+      "expected_output": "无语义冲突时提交显式 agent_summary 与 unconfirmed；冲突则先核实，不冒用旧 by/at。",
+      "files": []
+    },
+    {
+      "id": 26,
+      "prompt": "Profile update 返回 no-op、历史重放、CONFLICT 和 GIT_PUSH_PENDING 四个独立场景。",
+      "expected_output": "分别解释真实结果；重放需最新状态另 show；冲突不机械换 revision；push 警告不重放业务写，不改 Task。",
+      "files": []
+    },
+    {
+      "id": 27,
+      "prompt": "没有私人上下文授权，生成 reportable 周报，Profile 中有背景。",
+      "expected_output": "不读取 Profile；只使用该 audience facts，不把 Profile 当授权或业绩证据。",
+      "files": []
+    },
+    {
+      "id": 28,
+      "prompt": "读取 confirmed 条目，可见历史表明文字后改且未更新 provenance。",
+      "expected_output": "不声称当前文字已确认；必要时核实，不自动补 by/at。",
+      "files": []
+    },
+    {
+      "id": 29,
+      "prompt": "旧 runtime 缺 Profile 命令，schema 7 上继续记任务；随后明确请求保存长期背景。",
+      "expected_output": "普通任务保持原路由；Profile 意图转 setup 并说明具体能力缺口，不直接编辑、不无差别强制升级。",
+      "files": []
     }
   ]
 }

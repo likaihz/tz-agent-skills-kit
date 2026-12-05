@@ -47,3 +47,11 @@ When `idea` versus `insight` is hard to distinguish (`难分`), prefer `idea`. A
 ## Correction
 
 Resolve and inspect the original event, then append `event.correct` with a complete replacement view and reason. Show old and corrected associations to the user. Use task transition compensation instead when the error changed task state.
+
+## Profile boundary
+
+Record transient statements and dated decisions as Events. Explicit durable
+background/role maintenance routes to work-ledger Profile; do not turn incidental
+context or ordinary work activity into a Profile update. A Profile write never
+creates an Event or transitions a Task implicitly. Existing schema 7 event work
+continues without a Profile capability requirement.

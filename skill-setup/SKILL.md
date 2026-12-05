@@ -18,7 +18,7 @@ Prepare a selected Skill's execution environment by satisfying its declared outc
 6. Complete Runtime preparation first: select an allowed strategy, install into an isolated user-level location, verify it with a temporary smoke test, and keep the prior stable executable available until any required persisted-data migration commits successfully.
 7. Complete Instance setup second: configure application paths, data stores, external services, and schedules only after the runtime is verified.
 8. When persisted schema differs, generate a migration plan, verify its exact affected paths and risks, then apply only that plan digest through the candidate runtime's transactional migration surface; atomically switch the stable executable and receipt immediately after success.
-9. Verify declared outcomes directly. For work-ledger, require CLI `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7, commands `knowledge.list` and `knowledge.show`, `features.knowledge_documents=true`, `features.knowledge_kind_document=true`, and `features.knowledge_kind_memo=true`. Stop and block all business writes until every gate passes; never use an older runnable CLI as a partial fallback.
+9. Verify declared outcomes directly. For work-ledger, require CLI `>=0.11.0,<1.0.0`, protocol 1, Vault schema 7 or compatible schema 8, commands `knowledge.list` and `knowledge.show`, `features.knowledge_documents=true`, `features.knowledge_kind_document=true`, and `features.knowledge_kind_memo=true`. Stop and block all business writes until every gate passes; never use an older runnable CLI as a partial fallback.
 10. Preserve compatible configuration, keep a working runtime when an upgrade fails, and make repeated setup idempotent.
 
 Read [references/setup-protocol.md](references/setup-protocol.md) for catalog discovery, safety, verification, repair, and update rules.
@@ -35,3 +35,12 @@ Read [references/setup-protocol.md](references/setup-protocol.md) for catalog di
 - Do not remove a runtime, configuration, schedule, or data store unless the user explicitly requests that scope.
 - Do not run `sudo` automatically.
 - Stop and explain a version, dependency, or migration conflict instead of inventing a migration.
+
+## Profile outcome
+
+For an explicit Profile request, merge the additional requirements from
+work-ledger references/profile.md and references/setup.md into this outcome.
+Probe the actual executable, its receipt and loaded Skill version. Profile
+requires schema 8 and the full declared feature/contract set; ordinary task,
+Event, Knowledge and report operations can continue on schema 7. Do not force a
+Profile migration, installation or scheduled task for an unrelated outcome.

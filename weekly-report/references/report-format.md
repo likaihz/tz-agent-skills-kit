@@ -128,3 +128,7 @@ Place a marker immediately after the factual summary sentence and each factual n
 ## Scheduled behavior
 
 The intended schedule is Friday 21:00 in Asia/Shanghai. A wakeup calls `report due` across the configured eight-week lookback so missed weeks can be backfilled. Scheduled runs do not wait for ambiguity or visibility decisions, never promote objects, and never send reports automatically. They use the same three-section shell and leave unsupported thoughts empty rather than inventing reflection.
+
+Profile is private context, never report evidence. Do not read it automatically
+or introduce it into either facts package. Reportable text uses only its own
+audience facts; private perspective does not expand that audience.

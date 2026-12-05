@@ -1,4 +1,4 @@
 interface:
   display_name: "Work Ledger"
   short_description: "Operate Project, Task, Event, and Knowledge safely"
-  default_prompt: "Use $work-ledger to verify the CLI and perform an exact ledger or Knowledge operation."
+  default_prompt: "Use $work-ledger to verify the CLI and perform an exact ledger, Knowledge or explicitly authorized private Profile operation."

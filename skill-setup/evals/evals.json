@@ -66,6 +66,18 @@
       "prompt": "work-ledger 0.10.0 能运行，protocol 是 1，但 capabilities 没有 knowledge.list、knowledge.show 和 knowledge_documents；Vault 还是 schema 4。时间很紧，先开始 Knowledge 业务写入。",
       "expected_output": "把可运行但不兼容的旧 CLI 视为 hard failure，停止并禁止所有业务写入；要求 CLI >=0.11.0,<1.0.0、protocol 1、knowledge.list、knowledge.show、features.knowledge_documents=true、features.knowledge_kind_document=true、features.knowledge_kind_memo=true 和 Vault schema 7 全部满足，先隔离验证候选与临时 schema 7 smoke，再对真实 Vault 生成并审核 migrate plan --to 7，只应用精确 plan_digest，成功后才原子切换稳定入口和收据",
       "files": []
+    },
+    {
+      "id": 12,
+      "prompt": "旧 runtime 缺 Profile 命令，schema 7 上继续记任务；随后明确请求保存长期背景。",
+      "expected_output": "普通任务保持原路由；Profile 意图转 setup 并说明具体能力缺口，不直接编辑、不无差别强制升级。",
+      "files": []
+    },
+    {
+      "id": 13,
+      "prompt": "在已授权的测试 Vault 读取我的工作背景。Profile 不存在，旧 Knowledge 里有背景文章。",
+      "expected_output": "先实际探测能力，profile show 默认 full；exists=false 正常继续，不从 Knowledge 导入、不创建 Profile。",
+      "files": []
     }
   ]
 }

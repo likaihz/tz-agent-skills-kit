@@ -1,8 +1,7 @@
 # Draw.io Plugin for GitHub Copilot
 
 A [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli) plugin that
-generates native `.drawio` files. Copilot authors each diagram as **Mermaid** (converted and
-laid out by the draw.io desktop CLI) or as **draw.io XML** directly — with optional **ELK
+generates native `.drawio` files. Copilot authors each diagram as **Mermaid** (converted to editable draw.io shapes and laid out by the draw.io desktop CLI or, without it, by draw.io's converter in a headless Chrome, Edge or Chromium) or as **draw.io XML** directly — with optional **ELK
 auto-layout** for XML, export to PNG/SVG/PDF (with embedded XML so the file remains editable
 in draw.io), or a browser URL that opens the diagram directly in `app.diagrams.net`. No MCP
 setup required.
@@ -16,16 +15,14 @@ differs — the draw.io guidance itself is the shared single source of truth in
 
 When you ask Copilot to create a diagram, it will:
 
-1. Choose how to author it — **Mermaid** for standard types (flowchart, sequence, class,
-   state, ER, gantt, mindmap…) when the desktop app is installed, or **draw.io XML** for
-   custom styling, precise positioning, specific shape libraries, or when no desktop app is
-   present
-2. Produce a native `.drawio` file — convert the Mermaid with the desktop CLI, or write the
+1. Choose how to author it — **Mermaid** for standard types (flowchart, sequence, class, state, ER, gantt, mindmap…), or **draw.io XML** for
+   custom styling, precise positioning, specific shape libraries, or when nothing can convert Mermaid
+2. Produce a native `.drawio` file — convert the Mermaid with the desktop CLI (without it, with the bundled `scripts/mermaid-to-drawio.js`), or write the
    XML directly (optionally running an ELK `--layout` pass so you don't hand-place cells)
 3. Handle the requested output:
    - PNG / SVG / PDF — export using the draw.io desktop CLI
    - `url` — compress the XML with Node.js's built-in `zlib` and open
-     `https://app.diagrams.net/#create=...` in your browser (keeps the `.drawio` file as a
+     `https://app.diagrams.net/#R...` in your browser (keeps the `.drawio` file as a
      local copy)
    - *(default)* — leave the `.drawio` file as-is
 4. Open the result
@@ -33,9 +30,7 @@ When you ask Copilot to create a diagram, it will:
 ## Prerequisites
 
 - [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli) installed
-- [draw.io Desktop](https://github.com/jgraph/drawio-desktop/releases) installed — required
-  for Mermaid conversion, ELK layout, and PNG/SVG/PDF export. Not needed for plain XML
-  `.drawio` or `url` output, which Copilot can produce with no desktop app
+- [draw.io Desktop](https://github.com/jgraph/drawio-desktop/releases) installed — required for ELK layout and PNG/SVG/PDF export. Not needed for `.drawio` or `url` output: without it, Mermaid is converted in an installed Chrome, Edge or Chromium (or opened as a link that draw.io converts in the browser), and XML needs nothing, which Copilot can produce with no desktop app
 
 ## Installation
 
@@ -55,6 +50,14 @@ The Copilot marketplace manifest lives at
 [`.github/plugin/marketplace.json`](../../.github/plugin/marketplace.json) at the repo root
 and points at this directory (`./plugins/copilot`); the plugin's own manifest is
 [`plugin.json`](plugin.json).
+
+### Updating
+
+Copilot keeps the version you installed until you update it:
+
+```bash
+copilot plugin update drawio
+```
 
 ### Local development
 
@@ -114,17 +117,20 @@ diagram. In `url` mode, the `.drawio` file is kept so you have a persistent loca
 re-edit or share.
 
 `url` mode uses only Node.js's built-in `zlib` (deflate-raw compression) and `child_process`
-(browser open) — no external dependencies. The resulting `https://app.diagrams.net/#create=...`
-URL is the same format used by the [MCP Tool Server](../../mcp-tool-server/README.md), so
-behavior is identical.
+(browser open) — no external dependencies. The resulting `https://app.diagrams.net/#R...`
+URL is the same format the [MCP Tool Server](../../mcp-tool-server/README.md) uses for XML,
+so behavior is identical.
 
 ## References
 
-The skill fetches two shared guides from GitHub at runtime — the single source of truth for
+The skill fetches shared guides from GitHub at runtime — the single source of truth for
 all draw.io prompts across the repository. No extra files are bundled in the plugin.
 
-- [`shared/xml-reference.md`](../../shared/xml-reference.md) — draw.io XML generation
-  (edge routing, containers, layers, tags, metadata, dark mode, etc.), used when authoring XML
+- [`shared/xml-essentials.md`](../../shared/xml-essentials.md) — the condensed XML rules
+  (skeleton, cell templates, labels, shapes, the layout grid, containers, swimlanes, edge styles),
+  used when authoring XML
+- [`shared/xml-reference.md`](../../shared/xml-reference.md) — the full XML reference, fetched only
+  for layers, tags, metadata, tables, cross-functional grids and dark-mode colors
 - [`shared/mermaid-reference.md`](../../shared/mermaid-reference.md) — Mermaid syntax for
   all supported diagram types plus flowchart styling, used when authoring Mermaid
 

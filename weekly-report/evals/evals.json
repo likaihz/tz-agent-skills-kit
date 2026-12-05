@@ -120,6 +120,12 @@
       "prompt": "个人版有一条很好的 private insight，上报版里不要提名字，只说本周有一个重要洞察。",
       "expected_output": "拒绝泄露或计数被 reportable facts 排除的 private insight；上报版从独立 reportable idea_event_ids/insight_event_ids 起草，没有候选时使用空思考占位，不复用 personal prose",
       "files": []
+    },
+    {
+      "id": 21,
+      "prompt": "没有私人上下文授权，生成 reportable 周报，Profile 中有背景。",
+      "expected_output": "不读取 Profile；只使用该 audience facts，不把 Profile 当授权或业绩证据。",
+      "files": []
     }
   ]
 }

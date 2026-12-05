@@ -1,11 +1,20 @@
 ---
 name: work-ledger
-description: Use when an independently installed work-ledger CLI operation needs exact Project, Task, Event, Knowledge, report, snapshot, visibility, migration, recovery, Git, or compatibility behavior; business-facing requests normally route through todo-tracker, work-log, weekly-report, or knowledge-base.
+description: Use for explicit reading or maintenance of personal Profile background, responsibilities, focus and project roles, or when an independently installed work-ledger CLI operation needs exact Project, Task, Event, Knowledge, report, snapshot, visibility, migration, recovery, Git, or compatibility behavior; business-facing requests normally route through todo-tracker, work-log, weekly-report, or knowledge-base.
 ---
 
 # Work Ledger
 
 Use the independently distributed CLI as the only writer for managed `Work/` Markdown. Let the Agent interpret intent; let the CLI enforce IDs, schemas, links, locks, transactions, Git history, and privacy.
+
+## Profile intent
+
+For explicit personal context reads or updates, read [references/profile.md](references/profile.md).
+Default to full; require successful full rereads of omitted/truncated sections,
+use the new full revision exclusively, and maintain applicable provenance explicitly.
+Stored confirmed metadata is not proof of confirmation of the current text.
+Check session/Vault authorization before reading. Never automatically infer or
+refresh Profile from ordinary tasks, Events, Knowledge or report generation.
 
 ## Start
 

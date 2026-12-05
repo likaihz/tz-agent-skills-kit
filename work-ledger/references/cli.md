@@ -218,3 +218,11 @@ Use `conflict_policy: fail` by default. Use `replace` or `candidate` only after 
 For a committed write, `git.push` is `pushed`, `pending`, `diverged`, or `not_needed`. Never retry the business mutation merely because push was not completed.
 
 Knowledge-specific business errors include `KNOWLEDGE_SLUG_CONFLICT`, `INVALID_KNOWLEDGE_SOURCE`, `VISIBILITY_CONFLICT`, `IMMUTABLE_FIELD`, `INVALID_TRANSITION`, `CONFLICT`, and `MIGRATION_CONFLICT`. Doctor reports invalid closure or digest coverage as errors and a compensated source as the `KNOWLEDGE_SOURCE_SUPPRESSED` warning. Do not invent alternate warning or collision codes.
+
+## Profile contract
+
+Read [profile.md](profile.md) for the explicit show/update contract, schema 8,
+reference multiset validation, confirmation maintenance and private consumption.
+Ordinary schema 7 business operations remain supported. Profile has its own
+revision; it is excluded from snapshot and report evidence. Never edit its file
+directly or treat a failed full read as usable compact context.

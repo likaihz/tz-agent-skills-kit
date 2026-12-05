@@ -7,11 +7,80 @@ import {
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import pako from "pako";
-import { normalizeDiagramXml, absolutizeImageUrls, INVALID_DIAGRAM_XML_MESSAGE } from "./normalize-diagram-xml.js";
+import { normalizeDiagramXml, normalizeOptionValue, absolutizeImageUrls, INVALID_DIAGRAM_XML_MESSAGE } from "./normalize-diagram-xml.js";
 import { buildTagMap } from "../../shared/shape-search.js";
 import { searchShapesAndIcons, DEFAULT_ICON_SERVICE_URL } from "../../shared/icon-search.js";
-import { withElkLayout, isFlowchartSource } from "../../shared/mermaid-elk.js";
+import { withElkLayout, isFlowchartSource, mermaidDiagramType } from "../../shared/mermaid-elk.js";
 import { normalizeDiagram } from "../../shared/normalize-model.js";
+import { addLabelPerimeters, fitEdgeLabels } from "../../shared/label-perimeter.js";
+import { snapWaypoints } from "../../shared/edge-waypoints.js";
+import { repairDiagramXml, leakedArguments } from "../../shared/repair-xml.js";
+import { createDiagramShorthand, expandDiagramShorthand } from "../../shared/diagram-shorthand.js";
+import { createIconResolver } from "../../shared/icon-resolver.js";
+import { ICON_TABLE, ICON_DATA } from "../../shared/icon-table.js";
+import { semanticToXml, SUPPORTED_TYPES as SEMANTIC_SUPPORTED_TYPES } from "../../shared/semantic/index.js";
+import { describeTool as describeSemanticTool, describeSchema as describeSemanticSchema, DESCRIBED_BY as SEMANTIC_DESCRIBED_BY } from "../../shared/semantic/description.js";
+import { readList as readSemanticList, typeName as semanticTypeName, fieldText as semanticFieldText } from "../../shared/semantic/spec.js";
+import { convertSource, serverConverts, typeName, FORMATS as CONVERT_FORMATS } from "../../shared/convert/index.js";
+import { describeSelection, fitSelection } from "../../shared/selection.js";
+import pkg from "../package.json" with { type: "json" };
+
+/**
+ * Mermaid defaults version of the diagrams this app creates
+ * (drawio-mermaid's mxMermaidToDrawio.DEFAULTS_VERSION): Mermaid 12's layout,
+ * theme and look per diagram type, as draw.io gives a new diagram. The
+ * preview, the mermaidData of "Open in draw.io" and the #create= links all
+ * use it, so a diagram looks the same in the preview and when it is opened
+ * or edited in draw.io. Bundles and draw.io builds without defaults versions
+ * ignore it (Mermaid 11's defaults).
+ */
+export const MERMAID_DEFAULTS_VERSION = "12";
+
+/**
+ * drawio-plantuml, the PlantUML converter draw.io loads for Arrange > Insert >
+ * Advanced > PlantUML (mxPlantUmlToDrawio.parseText), on the CDN the viewer
+ * comes from. The viewer loads it only for a PlantUML diagram.
+ */
+export const PLANTUML_URL = "https://viewer.diagrams.net/js/plantuml/drawio-plantuml.min.js";
+
+/** The draw.io editor the links open, unless DRAWIO_BASE_URL names another. */
+export const DEFAULT_DRAWIO_BASE_URL = "https://app.diagrams.net/";
+
+/**
+ * The editor link up to its hash, for "Open in draw.io" and the link for
+ * clients without an MCP Apps UI: the base URL with pv=0&grid=0 added to its
+ * query. A self-hosted draw.io is set with DRAWIO_BASE_URL, as in the tool
+ * server; only the links change, the viewer, shape images and libraries still
+ * load from diagrams.net, so the inline preview needs no sign-in to that
+ * draw.io. Anything but an http(s) URL throws, so a typo fails at startup
+ * rather than in every link.
+ *
+ * @param {string} [drawioBaseUrl] - DRAWIO_BASE_URL (default app.diagrams.net).
+ * @returns {string}
+ */
+export function editorLinkBase(drawioBaseUrl)
+{
+  var url;
+
+  try
+  {
+    url = new URL(drawioBaseUrl || DEFAULT_DRAWIO_BASE_URL);
+  }
+  catch (e)
+  {
+    url = null;
+  }
+
+  if (url == null || (url.protocol !== "https:" && url.protocol !== "http:"))
+  {
+    throw new Error("DRAWIO_BASE_URL is not an http(s) URL: " + drawioBaseUrl);
+  }
+
+  url.hash = "";
+  url.search = (url.search ? url.search + "&" : "?") + "pv=0&grid=0";
+
+  return url.href;
+}
 
 /**
  * Build the self-contained HTML string that renders diagrams.
@@ -28,10 +97,14 @@ import { normalizeDiagram } from "../../shared/normalize-model.js";
  * @param {string} [mermaidJs] - If provided, inlines this drawio-mermaid bundle instead of loading it from CDN. Exposes `mxMermaidToDrawio.parseText(text, config)`; reads `globalThis.ELK` on init (loaded before it either way).
  * @param {object} [options] - Optional configuration.
  * @param {string} [options.viewerJs] - If provided, inlines this JS instead of loading viewer-static.min.js from CDN.
+ * @param {string} [options.plantumlJs] - If provided, inlines this drawio-plantuml bundle (`mxPlantUmlToDrawio.parseText(text, config)`) instead of loading it from PLANTUML_URL when a PlantUML diagram comes in.
  * @param {string} [options.elkJs] - If provided, inlines this drawio-elk bundle instead of loading it from CDN. Defines `var ELK` (engine) plus `ElkLayout`/`ElkAdapter`/`ElkApplier` (the mxGraph bridge + postLayout facade), consumed by drawio-mermaid and the postLayout pass. Loaded before mermaid.
  * @param {string} [options.libavoidJs] - If provided, inlines this libavoid-js bundle (the drawio-dev js/libavoid-js/libavoid.min.js pure-JS build, used as-is — a self-contained classic script that publishes `globalThis.Avoid` and parks `window.__libavoidReady` synchronously) with libavoid-routing.js (defines `globalThis.AvoidRouting`) appended, instead of loading the libavoid block from the CDN. Powers the `routing: "libavoid"` edge-routing pass.
  * @param {string[]} [options.libavoidUrls] - The two libavoid script URLs in load order (pure-JS router bundle, routing core), typically ETag-versioned (libavoid-versions.js) so a draw.io release busts the browser cache immediately. Defaults to the plain CDN URLs; ignored when libavoidJs inlines a local build.
  * @param {string} [options.buildId] - Build identifier (git SHA + timestamp). Exposed as window.__DRAWIO_BUILD in the iframe.
+ * @param {string} [options.drawioBaseUrl] - The draw.io editor "Open in draw.io" opens (DRAWIO_BASE_URL, see editorLinkBase). Exposed as window.__DRAWIO_EDITOR_URL in the iframe; pass the same value to createServer.
+ * @param {string} [options.semanticJs] - The semantic engine as a classic script (bundleSemanticEngine in src/semantic-bundle.js), inlined so the viewer lays out a create_semantic_diagram description while it streams, and previews Mermaid, PlantUML and CSV with the server's conversion (shared/convert). Pass it when that tool is offered or a format is converted; without it the diagram shows when the result arrives.
+ * @param {string[]} [options.convertFormats] - The formats create_diagram converts on the server (resolveConvertFormats); pass the same list to createServer. The viewer previews them with the same conversion.
  * @returns {string} Self-contained HTML string.
  */
 export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
@@ -39,7 +112,18 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
   var viewerJs = (options && options.viewerJs) || null;
   var elkJs = (options && options.elkJs) || null;
   var libavoidJs = (options && options.libavoidJs) || null;
+  // drawio-plantuml inlined (PLANTUML_PATH, dev); loaded on demand otherwise
+  var plantumlJs = (options && options.plantumlJs) || null;
+  // The semantic engine as a classic script (src/semantic-bundle.js), only
+  // when create_semantic_diagram is offered: the preview while a
+  // description streams in.
+  var semanticJs = (options && options.semanticJs) || null;
+  // The formats the server converts (shared/convert): the viewer previews
+  // them with the same conversion, from the engine script above.
+  var convertFormats = (options && options.convertFormats) || CONVERT_FORMATS;
   var buildId = (options && options.buildId) || "unknown";
+  // The URL comes from the environment: never let it close the script element
+  var editorUrlJs = JSON.stringify(editorLinkBase(options && options.drawioBaseUrl)).replace(/</g, "\\u003C");
 
   // libavoid-js (obstacle-avoiding orthogonal edge router). libavoid.min.js
   // is the pure-JS Emscripten build from drawio-dev js/libavoid-js/ — a
@@ -101,8 +185,8 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         --viewer-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
         --viewer-btn-fg: #1a1a1a;
         --viewer-btn-border: rgba(0, 0, 0, 0.14);
-        --viewer-btn-border-hover: rgba(0, 0, 0, 0.28);
         --viewer-btn-bg-hover: rgba(0, 0, 0, 0.06);
+        --viewer-notice-fg: #b45309;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -114,8 +198,8 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
              on a dark page) made the buttons nearly invisible. */
           --viewer-btn-fg: #e6e6e6;
           --viewer-btn-border: rgba(255, 255, 255, 0.18);
-          --viewer-btn-border-hover: rgba(255, 255, 255, 0.32);
           --viewer-btn-bg-hover: rgba(255, 255, 255, 0.08);
+          --viewer-notice-fg: #fbbf24;
         }
       }
       body {
@@ -161,21 +245,33 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
       }
       #diagram-container.streaming {
         min-height: 320px;
-        /* Hard cap (inline mode only) so the iframe never grows past
-           the chat viewport. The host (Claude.ai) only honors
-           sendSizeChanged growth, not shrinks — conservative start.
-           Fullscreen overrides this below. The toolbar Expand button
-           swaps --inline-max-h via body.expanded for diagrams where
-           480 px clips a tall diagram. */
+        /* Cap in inline mode only. The script sets --inline-max-h on
+           the root to its inline cap (up to 720 px, see inlineHeightCap),
+           so this agrees with the fit math. Fullscreen overrides this
+           below. The toolbar Expand button sets --inline-max-h to 1000 px
+           via body.expanded. */
         max-height: var(--inline-max-h, 480px);
         position: relative;
       }
       body.expanded {
         --inline-max-h: 1000px;
       }
+      /* The diagram continues below the visible area (the readable top
+         view of a tall diagram): fade the bottom edge into the card. */
+      #diagram-container.streaming.more-below::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 48px;
+        pointer-events: none;
+        border-radius: 0 0 12px 12px;
+        background: linear-gradient(to bottom, transparent, var(--viewer-card-bg));
+      }
       /* In fullscreen, the iframe IS the viewport (with body padding
          reserved for the prompt overlay), so let the streaming card
-         fill all the available height instead of clipping at 480 px. */
+         fill all the available height instead of the inline cap. */
       body.fullscreen #diagram-container.streaming {
         max-height: none;
       }
@@ -219,6 +315,43 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         touch-action: none;
       }
       #diagram-container.custom-viewer.dragging { cursor: grabbing; }
+      /* How many cells the user has selected, and that the chat sees them
+         (updateSelectionBadge). Its own presses stop there, so a click on
+         it neither marks nor clears, and its tooltip shows. */
+      #diagram-container .selection-badge {
+        display: block;
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        z-index: 2;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font: 12px/18px system-ui, -apple-system, "Segoe UI", sans-serif;
+        white-space: nowrap;
+        color: #ffffff;
+        background: #0086cc;
+        cursor: default;
+      }
+      #diagram-container.custom-viewer.select-tool {
+        cursor: default;
+      }
+      /* A pen over the diagram with the cursor tool draws a band in any
+         direction, inline too, where a finger's swipe scrolls the chat */
+      #diagram-container.custom-viewer.select-tool.pen-near {
+        touch-action: none;
+      }
+      /* The rubberband of the cursor tool */
+      #diagram-container .rubberband {
+        display: block;
+        position: absolute;
+        z-index: 2;
+        border: 1px dashed #0086cc;
+        background: rgba(0, 134, 204, 0.08);
+        pointer-events: none;
+      }
+      #diagram-container .rubberband[hidden] {
+        display: none;
+      }
       /* When the user pans or zooms past the original SVG bbox, the
          CSS transform paints content outside the SVG's intrinsic box
          and outside the .mxgraph wrappers — the default overflow:hidden
@@ -265,9 +398,16 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         max-width: none !important;
       }
 
+      /* The toolbar is a row of groups (.group): the tools, zoom, open, copy
+         and export, layout, fullscreen and expand, help. Each group is a
+         pill, a rounded frame around its buttons, and a small gap sets the
+         pills apart; a group with no button shown is left out (.empty,
+         updateToolbarGroups). The pills are 34 px tall, so the toolbar's
+         padding is 6 px where the 30 px buttons had 8. */
       #toolbar {
         display: none;
-        padding: 8px;
+        align-items: center;
+        padding: 6px 8px;
         gap: 6px;
         opacity: 0;
         transform: translateY(8px);
@@ -277,31 +417,82 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         opacity: 1;
         transform: translateY(0);
       }
+      #toolbar .group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        flex-shrink: 0;
+        border: 1px solid var(--color-border, var(--viewer-btn-border));
+        border-radius: 8px;
+      }
+      /* The groups with labels give way first, as their buttons do */
+      #toolbar #file-group,
+      #toolbar #layout-group {
+        flex-shrink: 1;
+        min-width: 0;
+      }
+      #toolbar .group.empty {
+        display: none;
+      }
+      /* The tools of the finished diagram (showViewerTools): the hand pans,
+         the cursor marks; the one in use is filled. */
+      #toolbar #tool-group button[aria-pressed="true"],
+      #toolbar #tool-group button[aria-pressed="true"]:hover {
+        color: #ffffff;
+        background: #0086cc;
+      }
+      /* The buttons have no frame of their own: their pill is the frame */
       #toolbar button {
         display: inline-flex;
         align-items: center;
         justify-content: center;
         gap: 6px;
-        padding: 0 12px;
-        height: 30px;
+        padding: 0 10px;
+        height: 28px;
         font-size: 12px;
         font-family: inherit;
         color: var(--color-text-primary, var(--viewer-btn-fg));
-        border: 1px solid var(--color-border, var(--viewer-btn-border));
+        border: 0;
         border-radius: 6px;
         background: transparent;
         cursor: pointer;
-        transition: background 0.15s ease, border-color 0.15s ease,
-                    color 0.15s ease, transform 0.08s ease;
+        white-space: nowrap;
+        min-width: 0;
+        transition: background 0.15s ease, color 0.15s ease,
+                    transform 0.08s ease;
+      }
+      /* A label never wraps: squeezed, it ends in an ellipsis until
+         fitToolbarLabels hides it. */
+      #toolbar button span {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      /* No room for the button labels (fitToolbarLabels): icons only, square
+         like the other buttons. Title and aria-label still name them. */
+      #toolbar.compact button span {
+        display: none;
+      }
+      #toolbar.compact button {
+        width: 28px;
+        padding: 0;
+        flex-shrink: 0;
+      }
+      /* Narrower than the icons (about 420 px with every button shown): a
+         second row instead of cutting off the last buttons. fitToolbarLabels
+         measures without the class, so labels go before anything wraps. */
+      #toolbar.compact {
+        flex-wrap: wrap;
       }
       #toolbar button:hover {
         background: var(--color-bg-hover, var(--viewer-btn-bg-hover));
-        border-color: var(--color-border-hover, var(--viewer-btn-border-hover));
       }
       #toolbar button:active { transform: translateY(1px); }
       #toolbar button.icon-only {
-        width: 30px;
+        width: 28px;
         padding: 0;
+        flex-shrink: 0;
       }
       #toolbar svg {
         width: 16px;
@@ -313,6 +504,159 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         fill: none;
         flex-shrink: 0;
       }
+      /* Shown only when the layout check found something (updateFixLayoutChip) */
+      #toolbar #fix-layout-btn svg {
+        color: var(--viewer-notice-fg);
+      }
+      #toolbar #fix-layout-btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      /* Tight toolbar: the chip's label goes first, before "Open in draw.io"
+         and "Copy" lose theirs (fitToolbarLabels) */
+      #toolbar.chip-compact #fix-layout-btn span {
+        display: none;
+      }
+      #toolbar.chip-compact #fix-layout-btn {
+        width: 28px;
+        padding: 0;
+        flex-shrink: 0;
+      }
+      /* Export and Copy are split buttons: the button does what it did
+         alone, the arrow beside it (shown only when there is an image
+         format) opens a menu of that default and the image formats. The
+         halves meet without a gap, their inner corners square. */
+      #toolbar .split {
+        display: inline-flex;
+        min-width: 0;
+      }
+      #toolbar #export-split,
+      #toolbar.compact .split,
+      #toolbar.compact .split > button {
+        flex-shrink: 0;
+      }
+      /* Icons only: the narrower gap between the pills makes up for the
+         arrows. */
+      #toolbar.compact {
+        gap: 4px;
+      }
+      #toolbar.compact .group,
+      #toolbar.compact #file-group,
+      #toolbar.compact #layout-group {
+        flex-shrink: 0;
+      }
+      #toolbar .split.has-menu > button:first-child {
+        border-top-right-radius: 0;
+        border-bottom-right-radius: 0;
+      }
+      #toolbar button.split-arrow,
+      #toolbar.compact button.split-arrow {
+        width: 16px;
+        padding: 0;
+        flex-shrink: 0;
+        border-top-left-radius: 0;
+        border-bottom-left-radius: 0;
+      }
+      #toolbar button.split-arrow svg {
+        width: 12px;
+        height: 12px;
+      }
+      /* While cells are marked, Copy and Export take only them
+         (updateExportButtons): their icons and labels turn the blue of the
+         badge and the arrow tool, and their tooltips say so. */
+      #toolbar .split.for-selection > button {
+        color: #0086cc;
+      }
+      @media (prefers-color-scheme: dark) {
+        #toolbar .split.for-selection > button {
+          color: #4db8ff;
+        }
+      }
+      #toolbar-menu {
+        display: none;
+        position: fixed;
+        z-index: 10;
+        min-width: 140px;
+        padding: 4px;
+        font-size: 12px;
+        color: var(--color-text-primary, var(--viewer-btn-fg));
+        background: var(--viewer-card-bg);
+        border: 1px solid var(--color-border, var(--viewer-btn-border));
+        border-radius: 8px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+      }
+      #toolbar-menu.shown {
+        display: block;
+      }
+      /* The tooltips of the toolbar's buttons and of the selection badge,
+         drawn in the page (showViewerTip): above the button, as the frame
+         ends below the toolbar, and below the badge. Dark on a light page,
+         light on a dark one. */
+      #viewer-tip {
+        position: fixed;
+        left: 0;
+        top: 0;
+        z-index: 20;
+        max-width: min(300px, calc(100vw - 12px));
+        padding: 5px 8px;
+        border-radius: 6px;
+        font: 12px/16px system-ui, -apple-system, "Segoe UI", sans-serif;
+        white-space: pre-line;
+        overflow-wrap: break-word;
+        color: #ffffff;
+        background: #1f1f1f;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        pointer-events: none;
+        visibility: hidden;
+        opacity: 0;
+        transition: opacity 0.1s ease;
+      }
+      #viewer-tip.shown {
+        visibility: visible;
+        opacity: 1;
+      }
+      @media (prefers-color-scheme: dark) {
+        #viewer-tip {
+          color: #1a1a1a;
+          background: #e6e6e6;
+        }
+      }
+      #toolbar-menu button {
+        display: block;
+        width: 100%;
+        padding: 6px 10px;
+        font: inherit;
+        color: inherit;
+        text-align: left;
+        white-space: nowrap;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        cursor: pointer;
+      }
+      #toolbar-menu button:hover,
+      #toolbar-menu button:focus-visible {
+        background: var(--color-bg-hover, var(--viewer-btn-bg-hover));
+        outline: none;
+      }
+      /* The default entry: what a click on the button does */
+      #toolbar-menu button.default {
+        font-weight: 600;
+      }
+      /* The lines of the help button's menu (viewerDiagLines) */
+      #toolbar-menu .menu-info {
+        max-width: 280px;
+        padding: 2px 10px;
+        font-size: 11px;
+        line-height: 15px;
+        color: var(--color-text-secondary, var(--viewer-btn-fg));
+        overflow-wrap: anywhere;
+      }
+      #toolbar-menu .separator {
+        height: 1px;
+        margin: 4px 6px;
+        background: var(--color-border, var(--viewer-btn-border));
+      }
 
       #error {
         display: none;
@@ -322,6 +666,13 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
         background: #fdf0ef;
         color: #c0392b;
         font-size: 13px;
+      }
+
+      /* not a failure: what happens instead (a description too large) */
+      #error.notice {
+        border-color: var(--color-border, var(--viewer-btn-border));
+        background: transparent;
+        color: inherit;
       }
 
       #mermaid-preview {
@@ -342,6 +693,21 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
     </style>
     <script>
       window.__DRAWIO_BUILD = ${JSON.stringify(buildId)};
+      window.__DRAWIO_EDITOR_URL = ${editorUrlJs};
+      // The last error in this frame, from the first script on, for the help
+      // button (viewerDiagLines): a failure nobody sees shows there
+      window.__DRAWIO_LAST_ERROR = null;
+      window.addEventListener('error', function(e)
+      {
+        window.__DRAWIO_LAST_ERROR = { message: String(e.message || 'error') +
+          ((e.lineno) ? ' (line ' + e.lineno + ')' : ''), at: Date.now() };
+      });
+      window.addEventListener('unhandledrejection', function(e)
+      {
+        var reason = e.reason;
+        window.__DRAWIO_LAST_ERROR = { message: 'unhandled rejection: ' +
+          String((reason != null && reason.message) ? reason.message : reason), at: Date.now() };
+      });
     </script>
   </head>
   <body>
@@ -350,58 +716,95 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
     <pre id="mermaid-preview"></pre>
     <div id="diagram-container"></div>
     <div id="toolbar">
-      <button id="zoom-out-btn" class="icon-only" style="display:none" title="Zoom out" aria-label="Zoom out">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="12" x2="18" y2="12"/></svg>
-      </button>
-      <button id="zoom-in-btn" class="icon-only" style="display:none" title="Zoom in" aria-label="Zoom in">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="6" x2="12" y2="18"/><line x1="6" y1="12" x2="18" y2="12"/></svg>
-      </button>
-      <button id="zoom-fit-btn" class="icon-only" style="display:none" title="Zoom in" aria-label="Zoom in">
-        <svg id="zoom-fit-icon-zoomin" viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="17" text-anchor="middle" font-family="-apple-system,system-ui,Segoe UI,sans-serif" font-size="13" font-weight="700" fill="currentColor" stroke="none">1:1</text></svg>
-        <svg id="zoom-fit-icon-fit" viewBox="0 0 24 24" aria-hidden="true" style="display:none"><polyline points="4 8 4 4 8 4"/><polyline points="16 4 20 4 20 8"/><polyline points="4 16 4 20 8 20"/><polyline points="16 20 20 20 20 16"/><rect x="8" y="9" width="8" height="6" rx="1"/></svg>
-      </button>
-      <button id="open-drawio" title="Open this diagram in draw.io to edit" aria-label="Open in draw.io">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6"/><path d="M10 14L20 4"/><path d="M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6"/></svg>
-        <span>Open in draw.io</span>
-      </button>
-      <button id="copy-xml-btn" title="Copy diagram XML to clipboard" aria-label="Copy XML">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        <span id="copy-xml-label">Copy</span>
-      </button>
-      <button id="fullscreen-btn" class="icon-only" title="Toggle fullscreen" aria-label="Toggle fullscreen">
-        <svg id="fs-icon-enter" viewBox="0 -960 960 960" aria-hidden="true"><path fill="currentColor" stroke="none" d="M120-120v-320h80v184l504-504H520v-80h320v320h-80v-184L256-200h184v80H120Z"/></svg>
-        <svg id="fs-icon-exit" viewBox="0 -960 960 960" aria-hidden="true" style="display:none"><path fill="currentColor" stroke="none" d="m136-80-56-56 264-264H160v-80h320v320h-80v-184L136-80Zm344-400v-320h80v184l264-264 56 56-264 264h184v80H480Z"/></svg>
-      </button>
-      <button id="expand-btn" class="icon-only" style="display:none" title="Expand vertically" aria-label="Expand vertically">
-        <svg id="expand-icon-expand" viewBox="0 -960 960 960" aria-hidden="true"><path fill="currentColor" stroke="none" d="M440-520v-208l-64 64-56-56 160-160 160 160-56 56-64-62v206h-80ZM440-440v208l-64-64-56 56 160 160 160-160-56-56-64 62v-206h-80Z"/></svg>
-        <svg id="expand-icon-collapse" viewBox="0 -960 960 960" aria-hidden="true" style="display:none"><path fill="currentColor" stroke="none" d="M440-880v208l-64-64-56 56 160 160 160-160-56-56-64 62v-206h-80ZM440-80v-208l-64 64-56-56 160-160 160 160-56 56-64-62v206h-80Z"/></svg>
-      </button>
-      <button id="layout-btn" class="icon-only" style="display:none" title="Layout: as authored" aria-label="Cycle layout">
-        <svg id="layout-icon-none" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="3" width="6" height="4" rx="1"/>
-          <rect x="13" y="6" width="6" height="4" rx="1"/>
-          <rect x="5" y="13" width="6" height="4" rx="1"/>
-          <rect x="15" y="16" width="5" height="4" rx="1"/>
-        </svg>
-        <svg id="layout-icon-horizontal" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
-          <rect x="2" y="9" width="5" height="6" rx="1"/>
-          <rect x="9.5" y="9" width="5" height="6" rx="1"/>
-          <rect x="17" y="9" width="5" height="6" rx="1"/>
-          <line x1="7" y1="12" x2="9.5" y2="12"/>
-          <line x1="14.5" y1="12" x2="17" y2="12"/>
-        </svg>
-        <svg id="layout-icon-vertical" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
-          <rect x="9" y="2" width="6" height="5" rx="1"/>
-          <rect x="9" y="9.5" width="6" height="5" rx="1"/>
-          <rect x="9" y="17" width="6" height="5" rx="1"/>
-          <line x1="12" y1="7" x2="12" y2="9.5"/>
-          <line x1="12" y1="14.5" x2="12" y2="17"/>
-        </svg>
-      </button>
-      <button id="help-btn" class="icon-only" title="Viewer help" aria-label="Viewer help">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1.1-1 1.7v.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/></svg>
-      </button>
+      <div id="tool-group" class="group" role="group" aria-label="Tools" style="display:none">
+        <button type="button" id="hand-tool-btn" class="icon-only" aria-pressed="true" title="Hand: drag to move the diagram" aria-label="Hand tool">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+        </button>
+        <button type="button" id="select-tool-btn" class="icon-only" aria-pressed="false" title="Select: click shapes to mark them for the chat, drag to mark an area" aria-label="Select tool">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 7.5-6.2 1.7L9.5 18z"/></svg>
+        </button>
+      </div>
+      <div id="zoom-group" class="group">
+        <button id="zoom-out-btn" class="icon-only" style="display:none" title="Zoom out" aria-label="Zoom out">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="12" x2="18" y2="12"/></svg>
+        </button>
+        <button id="zoom-in-btn" class="icon-only" style="display:none" title="Zoom in" aria-label="Zoom in">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="6" x2="12" y2="18"/><line x1="6" y1="12" x2="18" y2="12"/></svg>
+        </button>
+        <button id="zoom-fit-btn" class="icon-only" style="display:none" title="Zoom in from the top" aria-label="Zoom in from the top">
+          <svg id="zoom-fit-icon-zoomin" viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="17" text-anchor="middle" font-family="-apple-system,system-ui,Segoe UI,sans-serif" font-size="13" font-weight="700" fill="currentColor" stroke="none">1:1</text></svg>
+          <svg id="zoom-fit-icon-fit" viewBox="0 0 24 24" aria-hidden="true" style="display:none"><polyline points="4 8 4 4 8 4"/><polyline points="16 4 20 4 20 8"/><polyline points="4 16 4 20 8 20"/><polyline points="16 20 20 20 20 16"/><rect x="8" y="9" width="8" height="6" rx="1"/></svg>
+        </button>
+      </div>
+      <div id="file-group" class="group">
+        <button id="open-drawio" title="Open this diagram in draw.io to edit" aria-label="Open in draw.io">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6"/><path d="M10 14L20 4"/><path d="M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6"/></svg>
+          <span>Open in draw.io</span>
+        </button>
+        <div id="copy-split" class="split">
+          <button id="copy-xml-btn" title="Copy diagram XML to clipboard" aria-label="Copy XML">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span id="copy-xml-label">Copy</span>
+          </button>
+          <button id="copy-menu-btn" class="split-arrow" style="display:none" title="More ways to copy" aria-label="More ways to copy" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="7 10 12 15 17 10"/></svg>
+          </button>
+        </div>
+        <div id="export-split" class="split" style="display:none">
+          <button id="export-btn" class="icon-only" title="Export as a draw.io file" aria-label="Export">
+            <svg viewBox="0 -960 960 960" aria-hidden="true"><path fill="currentColor" stroke="none" d="M480-320 280-520l56-58 104 104v-326h80v326l104-104 56 58-200 200ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z"/></svg>
+          </button>
+          <button id="export-menu-btn" class="split-arrow" style="display:none" title="More ways to export" aria-label="More ways to export" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="7 10 12 15 17 10"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="layout-group" class="group">
+        <button id="layout-btn" class="icon-only" style="display:none" title="Layout: as authored" aria-label="Cycle layout">
+          <svg id="layout-icon-none" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="6" height="4" rx="1"/>
+            <rect x="13" y="6" width="6" height="4" rx="1"/>
+            <rect x="5" y="13" width="6" height="4" rx="1"/>
+            <rect x="15" y="16" width="5" height="4" rx="1"/>
+          </svg>
+          <svg id="layout-icon-horizontal" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
+            <rect x="2" y="9" width="5" height="6" rx="1"/>
+            <rect x="9.5" y="9" width="5" height="6" rx="1"/>
+            <rect x="17" y="9" width="5" height="6" rx="1"/>
+            <line x1="7" y1="12" x2="9.5" y2="12"/>
+            <line x1="14.5" y1="12" x2="17" y2="12"/>
+          </svg>
+          <svg id="layout-icon-vertical" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
+            <rect x="9" y="2" width="6" height="5" rx="1"/>
+            <rect x="9" y="9.5" width="6" height="5" rx="1"/>
+            <rect x="9" y="17" width="6" height="5" rx="1"/>
+            <line x1="12" y1="7" x2="12" y2="9.5"/>
+            <line x1="12" y1="14.5" x2="12" y2="17"/>
+          </svg>
+        </button>
+        <button id="fix-layout-btn" style="display:none" title="Fix layout issues" aria-label="Fix layout issues">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9.5" x2="12" y2="13.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/></svg>
+          <span id="fix-layout-label">Fix layout</span>
+        </button>
+      </div>
+      <div id="view-group" class="group">
+        <button id="fullscreen-btn" class="icon-only" title="Toggle fullscreen" aria-label="Toggle fullscreen">
+          <svg id="fs-icon-enter" viewBox="0 -960 960 960" aria-hidden="true"><path fill="currentColor" stroke="none" d="M120-120v-320h80v184l504-504H520v-80h320v320h-80v-184L256-200h184v80H120Z"/></svg>
+          <svg id="fs-icon-exit" viewBox="0 -960 960 960" aria-hidden="true" style="display:none"><path fill="currentColor" stroke="none" d="m136-80-56-56 264-264H160v-80h320v320h-80v-184L136-80Zm344-400v-320h80v184l264-264 56 56-264 264h184v80H480Z"/></svg>
+        </button>
+        <button id="expand-btn" class="icon-only" style="display:none" title="Expand vertically" aria-label="Expand vertically">
+          <svg id="expand-icon-expand" viewBox="0 -960 960 960" aria-hidden="true"><path fill="currentColor" stroke="none" d="M440-520v-208l-64 64-56-56 160-160 160 160-56 56-64-62v206h-80ZM440-440v208l-64-64-56 56 160 160 160-160-56-56-64 62v-206h-80Z"/></svg>
+          <svg id="expand-icon-collapse" viewBox="0 -960 960 960" aria-hidden="true" style="display:none"><path fill="currentColor" stroke="none" d="M440-880v208l-64-64-56 56 160 160 160-160-56-56-64 62v-206h-80ZM440-80v-208l-64 64-56-56 160-160 160 160-56 56-64-62v206h-80Z"/></svg>
+        </button>
+      </div>
+      <div id="help-group" class="group">
+        <button id="help-btn" class="icon-only" title="Viewer help" aria-label="Viewer help">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1.1-1 1.7v.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/></svg>
+        </button>
+      </div>
     </div>
+    <div id="toolbar-menu" role="menu"></div>
+    <div id="viewer-tip" role="tooltip"></div>
 
     <!-- draw.io viewer -->
     <script>window.DRAWIO_BASE_URL = "https://app.diagrams.net";<\/script>
@@ -410,7 +813,7 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
       : '<script src="https://viewer.diagrams.net/js/viewer-static.min.js"><\/script>'
     }
 
-    <!-- pako deflate (inlined, for #create URL generation) -->
+    <!-- pako deflate (inlined, for the "Open in draw.io" link) -->
     <script>${pakoDeflateJs}</script>
 
     <!-- drawio-elk. Defines var ELK + ElkLayout/ElkAdapter/ElkApplier (engine + mxGraph bridge), consumed by drawio-mermaid and the postLayout pass. Must come before drawio-mermaid. -->
@@ -439,11 +842,60 @@ export function buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs, options)
       : '<script src="https://viewer.diagrams.net/js/mermaid/drawio-mermaid.min.js"><\/script>'
     }
 
+    <!-- drawio-plantuml, inlined only for local builds (options.plantumlJs). Otherwise
+         the viewer loads it from PLANTUML_URL when a PlantUML diagram comes in. -->
+    ${plantumlJs ? '<script>' + plantumlJs + '<\/script>' : ''}
+
     <!-- MCP Apps SDK (inlined, exports stripped, App alias added) -->
     <script>
 ${appWithDepsJs}
 ${normalizeDiagramXml.toString()}
+${normalizeOptionValue.toString()}
 ${absolutizeImageUrls.toString()}
+${trimCsv.toString()}
+${sourceArgument.toString()}
+
+// The cells the user selected, described as the tool server's
+// get_editor_selection describes them (shared/selection.js)
+${describeSelection.toString()}
+${fitSelection.toString()}
+
+// Table rows (rows="PK id|…") and role styles (role=step, …) expanded into
+// draw.io cells and styles, as the server does (shared/diagram-shorthand.js),
+// so that the diagram draws the same from the raw tool input while it streams.
+${createDiagramShorthand.toString()}
+var expandDiagramShorthand = createDiagramShorthand().expand;
+
+// --- Icons by name (shared/icon-resolver.js) ---
+// \`icon=aws lambda\` in a style becomes the official icon while the XML
+// streams in, as the server does for the result. The icons that are data URIs
+// (some Google Cloud ones) stay on the server and show as a placeholder here
+// until the result arrives.
+${createIconResolver.toString()}
+var ICON_TABLE = ${JSON.stringify(ICON_TABLE)};
+var iconResolver = null;
+
+function expandIcons(xml)
+{
+  if (typeof xml !== 'string' || !/(^|[;"'\\s])icon\\s*=/i.test(xml))
+  {
+    return xml;
+  }
+
+  try
+  {
+    if (iconResolver == null)
+    {
+      iconResolver = createIconResolver(ICON_TABLE);
+    }
+
+    return iconResolver.applyToXml(xml).xml;
+  }
+  catch (e)
+  {
+    return xml;
+  }
+}
 
 // --- XML healing for partial/streaming XML ---
 
@@ -532,6 +984,12 @@ function healPartialXml(partialXml)
 }
 
 // --- Mermaid streaming: heal partial text + content-address cell IDs ---
+
+// See MERMAID_DEFAULTS_VERSION in shared.js
+var MERMAID_DEFAULTS_VERSION = ${JSON.stringify(MERMAID_DEFAULTS_VERSION)};
+// The formats the server converts into draw.io cells (shared/convert): the
+// preview runs the same conversion (DrawioSemantic.convertSource).
+var CONVERT_FORMATS = ${JSON.stringify(convertFormats)};
 
 // De-dupe: last healed+parsed text we merged. Reset on endStreaming.
 var lastMergedMermaidText = null;
@@ -1026,7 +1484,13 @@ const mermaidPreviewEl = document.getElementById("mermaid-preview");
 const openDrawioBtn  = document.getElementById("open-drawio");
 const fullscreenBtn  = document.getElementById("fullscreen-btn");
 const copyXmlBtn     = document.getElementById("copy-xml-btn");
-const layoutBtn      = document.getElementById("layout-btn");
+const copyMenuBtn    = document.getElementById("copy-menu-btn");
+const exportSplit    = document.getElementById("export-split");
+const exportBtn      = document.getElementById("export-btn");
+const exportMenuBtn  = document.getElementById("export-menu-btn");
+const toolbarMenuEl  = document.getElementById("toolbar-menu");
+const layoutBtn     = document.getElementById("layout-btn");
+const fixLayoutBtn  = document.getElementById("fix-layout-btn");
 var drawioEditUrl = null;
 var currentXml = null;
 // Mermaid source backing the current diagram (null for plain-XML diagrams).
@@ -1050,6 +1514,82 @@ var dblclickZoomedIn = false;
 var currentDisplayMode = 'inline';
 
 var app = new App({ name: "draw.io Diagram Viewer", version: "1.0.0" });
+
+// --- The user's selection, for the model ---
+//
+// The user switches the finished diagram from the hand tool (pan, the
+// default) to the cursor tool, in the bar at its bottom: then a click marks
+// or unmarks the cell under the pointer, a drag draws a rubberband that adds
+// every cell it touches, and a click on the background or Escape clears the
+// selection. The model gets the selection two ways, in the shape of the
+// tool server's get_editor_selection (shared/selection.js): with the next
+// message, added to the diagram's own update (ui/update-model-context keeps
+// only the last one), and from get_selection, a tool of this app that the host
+// can offer the model. Nothing changes until the user marks a cell.
+var SELECTION_CONTEXT_DELAY_MS = 400;
+// The selection's JSON, at most: XML first, then long styles, then cells are
+// left out
+var SELECTION_MAX_CHARS = 20000;
+// An update with the selection that the host refused goes again after this,
+// at most this often in a row
+var SELECTION_RETRY_MS = 1000;
+var SELECTION_RETRY_MAX = 3;
+var SELECTION_COLOR = '#00a8ff';
+var selectedCellIds = [];
+var selectionHighlights = [];
+var selectionContextTimer = null;
+// The chat may have a selection from this viewer: an update with one went out,
+// and no clear the host took since, so clearing it is sent too
+var selectionContextSent = false;
+// The updates with the selection sent so far, and the refused ones sent again
+// in a row (selectionUpdateStarted, selectionUpdateDone)
+var selectionUpdateSeq = 0;
+var selectionRetries = 0;
+var selectionRetryTimer = null;
+// While a rubberband is dragged, the selection from before it: the band's
+// cells are only drawn until it is let go (chatSelectionIds)
+var selectionBandBase = null;
+// What the last update for the diagram had, which the selection is added to
+var modelContextBase = null;
+var selectionBadge = null;
+// The tool of the finished diagram (showViewerTools): 'hand' pans, the
+// default, 'select' is the cursor tool, which selects
+var viewerTool = 'hand';
+var selectionPageXml = null;
+var selectionPageValue = null;
+// What the viewer saw last, for the help button: its tooltip and, after a
+// tap with a finger or a pen, which shows no tooltip, its menu
+// (viewerDiagLines). A user who can't select reads there whether their
+// presses reach the diagram and what the cursor tool made of them (prototype)
+var viewerDiag = { started: Date.now(), resets: 0, pointer: null, presses: 0, moves: 0,
+  outcome: null, chat: null };
+
+// Declared before connect: the SDK lists the app's tools in its
+// capabilities from the handshake on
+if (typeof app.registerTool === 'function')
+{
+  try
+  {
+    app.registerTool('get_selection', {
+      title: 'Selected shapes',
+      description: 'The cells the user has selected in the draw.io diagram shown in the chat, for when they say "this", "these" or "the selected shapes": ' +
+        'per cell its id, type (node or edge), label, whether the user selected it (false for a cell inside a selected container), its container, ' +
+        'the ends of a connector, metadata, style and XML. An empty selection means nothing is selected.',
+      annotations: { readOnlyHint: true }
+    }, function()
+    {
+      var result = currentSelectionResult();
+
+      console.log('[selection] get_selection', result.status, result.selection.length);
+
+      return selectionToolResult(result);
+    });
+  }
+  catch (e)
+  {
+    console.log('[selection] registerTool failed', e && e.message);
+  }
+}
 
 /**
  * Apply layout adjustments for the current display mode. In fullscreen
@@ -1168,8 +1708,8 @@ function maxViewportHeight()
   }
   else
   {
-    // Inline mode: cap at STREAM_VIEWPORT_MAX_HEIGHT_INLINE no matter
-    // what the host reports. Claude.ai sometimes hands back a huge
+    // Inline mode: cap at STREAM_VIEWPORT_MAX_HEIGHT_INLINE, or lower
+    // when the host reports less. Claude.ai sometimes hands back a huge
     // containerDimensions.maxHeight (full viewport), and we don't want
     // to consume that — the prompt box still needs to be visible. Also
     // can't trust window.innerHeight as a fallback: it reflects the
@@ -1177,6 +1717,13 @@ function maxViewportHeight()
     // back to make us grow without bound.
     available = STREAM_VIEWPORT_MAX_HEIGHT_INLINE;
     if (hostMaxH != null && hostMaxH < available) available = hostMaxH;
+
+    if (hostMaxH !== lastLoggedHostMaxH)
+    {
+      lastLoggedHostMaxH = hostMaxH;
+      console.log('[inline-height] host maxHeight ' + hostMaxH +
+                  ' px, cap ' + STREAM_VIEWPORT_MAX_HEIGHT_INLINE + ' px');
+    }
   }
 
   return Math.max(STREAM_VIEWPORT_MIN_HEIGHT, available - measureChrome());
@@ -1190,8 +1737,16 @@ app.onhostcontextchanged = function()
 function showError(message)
 {
   loadingEl.style.display = "none";
+  errorEl.classList.remove("notice");
   errorEl.style.display = "block";
   errorEl.textContent = message;
+}
+
+// What happens instead of the diagram, where that is no failure.
+function showNotice(message)
+{
+  showError(message);
+  errorEl.classList.add("notice");
 }
 
 function waitForGraphViewer()
@@ -1284,19 +1839,162 @@ function whenDocumentLaidOut()
 // is almost always identical to the last streaming partial.
 var lastConvertedMermaidText = null;
 var lastConvertedMermaidXml = null;
+// Whether the cached conversion measured its labels in the diagram's fonts
+var lastConvertedMermaidFonts = false;
 
-function rememberMermaidConversion(text, xml)
+function rememberMermaidConversion(text, xml, fontsLoaded)
 {
   lastConvertedMermaidText = text;
   lastConvertedMermaidXml = xml;
+  lastConvertedMermaidFonts = fontsLoaded !== false;
   currentMermaidText = text;
+  currentSourceFormat = null;
+  currentPlantUmlText = null;
+}
+
+// ─── Mermaid fonts ───────────────────────────────────────────────
+// parseText measures every label in the font the diagram is drawn in:
+// Recursive, a Google font, for the redux themes of Mermaid 12. Measured
+// before the font has loaded, labels are sized in a fallback font and then
+// drawn wider in Recursive. So the final conversion waits for the fonts the
+// bundle names (mxMermaidToDrawio.getFonts), at most MERMAID_FONT_TIMEOUT ms,
+// as draw.io's EditorUi.loadMermaidFonts does before it converts. Streaming
+// previews don't wait: they start the load, and the final conversion parses
+// again when the last preview was measured without the fonts.
+var MERMAID_FONT_TIMEOUT = 3000;
+var mermaidFontLoads = {};
+
+function mermaidFonts(text)
+{
+  try
+  {
+    var fonts = (typeof mxMermaidToDrawio !== 'undefined' &&
+      typeof mxMermaidToDrawio.getFonts === 'function') ?
+      mxMermaidToDrawio.getFonts(text, null, { version: MERMAID_DEFAULTS_VERSION }) : null;
+
+    return Array.isArray(fonts) ? fonts : [];
+  }
+  catch (e)
+  {
+    // parseText reports the error
+    return [];
+  }
+}
+
+function loadMermaidFont(font)
+{
+  var key = font.name + '|' + font.url;
+
+  if (mermaidFontLoads[key] == null)
+  {
+    var entry = { done: false };
+
+    entry.promise = new Promise(function(resolve)
+    {
+      var finish = function()
+      {
+        entry.done = true;
+        resolve();
+      };
+
+      setTimeout(finish, MERMAID_FONT_TIMEOUT);
+
+      // The stylesheet only declares the font faces, which are fetched when
+      // text uses them, so the family is loaded explicitly. Until the
+      // stylesheet is in, document.fonts.load knows no face of the family
+      // and resolves with none, so it is asked again: parseText adds the
+      // stylesheet itself when it first converts such a diagram, and
+      // Graph.addFont then calls back at once.
+      var load = function()
+      {
+        if (entry.done)
+        {
+          return;
+        }
+
+        if (document.fonts != null && typeof document.fonts.load === 'function')
+        {
+          document.fonts.load('1em "' + font.name + '"').then(function(faces)
+          {
+            if (faces != null && faces.length > 0)
+            {
+              finish();
+            }
+            else
+            {
+              setTimeout(load, 100);
+            }
+          }, finish);
+        }
+        else
+        {
+          finish();
+        }
+      };
+
+      try
+      {
+        if (typeof Graph !== 'undefined' && typeof Graph.addFont === 'function')
+        {
+          Graph.addFont(font.name, font.url, load);
+        }
+        else
+        {
+          load();
+        }
+      }
+      catch (e)
+      {
+        finish();
+      }
+    });
+
+    mermaidFontLoads[key] = entry;
+  }
+
+  return mermaidFontLoads[key];
+}
+
+// Resolves once the fonts of the diagram have loaded or timed out; never rejects
+function loadMermaidFonts(text)
+{
+  return Promise.all(mermaidFonts(text).map(function(font)
+  {
+    return loadMermaidFont(font).promise;
+  }));
+}
+
+// Whether parseText would measure the labels of this diagram in its fonts now.
+// Starts loading the fonts that aren't.
+function mermaidFontsReady(text)
+{
+  return mermaidFonts(text).every(function(font)
+  {
+    return loadMermaidFont(font).done;
+  });
+}
+
+// EditorUi.parseMermaidDiagram's message for a conversion without cells
+var MERMAID_NOTHING_TO_DRAW = 'Nothing to draw: the diagram is empty or its statements were not recognized';
+
+function mermaidXmlHasCells(xml)
+{
+  return / (vertex|edge)="1"/.test(xml);
 }
 
 function convertMermaidToXml(mermaidText)
 {
+  return loadMermaidFonts(mermaidText).then(function()
+  {
+    return convertMermaidToXmlNow(mermaidText);
+  });
+}
+
+function convertMermaidToXmlNow(mermaidText)
+{
   // Cache hit — skip parseText entirely.
   if (mermaidText === lastConvertedMermaidText &&
-      lastConvertedMermaidXml != null)
+      lastConvertedMermaidXml != null && lastConvertedMermaidFonts)
   {
     return Promise.resolve(lastConvertedMermaidXml);
   }
@@ -1311,22 +2009,29 @@ function convertMermaidToXml(mermaidText)
     return Promise.reject(new Error("drawio-mermaid bundle not loaded"));
   }
 
-  // Always render with the 'default' theme: its palette is expressed in
-  // light-dark() adaptive colors, so a single render is correct in BOTH light
-  // and dark hosts (the viewer/editor color-scheme selects the variant). The
-  // named 'dark' theme is mermaid's STATIC dark palette — forcing it on a dark
-  // host bakes in fixed dark colors that then render wrong if the same diagram
-  // is later opened or exported in light mode. light-dark() is the dark-mode
-  // support; don't override it based on the host's current color-scheme.
-  var config = { theme: 'default' };
+  // No theme is forced: the diagram gets the defaults of
+  // MERMAID_DEFAULTS_VERSION (the theme draw.io gives a new diagram, and the
+  // one it re-converts with on edit), and its own theme still wins. Never
+  // pass the host's color-scheme as theme 'dark': that is mermaid's STATIC
+  // dark palette, which renders wrong once the diagram is opened or exported
+  // in light mode. draw.io adapts the light themes to dark hosts itself.
+  var opts = { version: MERMAID_DEFAULTS_VERSION };
 
   try
   {
-    var xml = mxMermaidToDrawio.parseText(mermaidText, config);
+    var xml = mxMermaidToDrawio.parseText(mermaidText, null, opts);
 
     if (xml == null)
     {
       return Promise.reject(new Error("Unsupported Mermaid diagram type"));
+    }
+
+    // The parsers skip statements they don't recognize, so a diagram can
+    // convert to no cells at all: say so, as draw.io does, instead of
+    // showing an empty frame
+    if (!mermaidXmlHasCells(xml))
+    {
+      return Promise.reject(new Error(MERMAID_NOTHING_TO_DRAW));
     }
 
     // Stabilize cell IDs so the streaming preview and the final render
@@ -1343,6 +2048,250 @@ function convertMermaidToXml(mermaidText)
   }
 }
 
+// --- PlantUML and CSV: converted here, with draw.io's own converters ---
+//
+// As in draw.io's Arrange > Insert > Advanced: PlantUML with drawio-plantuml
+// (mxPlantUmlToDrawio), CSV with the CSV import of the viewer bundle
+// (EditorUi.prototype.doImportCsv). Both are drawn complete, like a Mermaid
+// result: nothing is shown while the text streams in.
+
+// The format the diagram was converted from here ('PlantUML' or 'CSV'), null
+// otherwise (Mermaid has currentMermaidText), and the PlantUML source that
+// "Open in draw.io" keeps in the diagram, as draw.io does, so it can be
+// edited as PlantUML there.
+var currentSourceFormat = null;
+var currentPlantUmlText = null;
+
+// The last conversion, so the tool input and the tool result convert once.
+var lastSourceConversion = null;
+
+// The PlantUML or CSV render in flight, a token of renderSourceDiagram. A
+// newer render, the tool result and endStreaming replace or clear it, and a
+// conversion that settles after that is dropped: the drawio-plantuml script
+// alone takes a while, and an error the server returned meanwhile would be
+// replaced by the diagram or by the converter's own error.
+var sourceRender = null;
+
+// drawio-plantuml is 1.2 MB, so it is loaded only for a PlantUML diagram,
+// from the CDN the viewer comes from (or inlined by buildHtml's plantumlJs).
+var PLANTUML_URL = ${JSON.stringify(PLANTUML_URL)};
+var plantUmlLoading = null;
+
+function isPlantUmlText(text)
+{
+  return typeof text === 'string' && /^\\s*@start[a-z]+\\b/im.test(text);
+}
+
+function loadPlantUml()
+{
+  if (typeof mxPlantUmlToDrawio !== 'undefined')
+  {
+    return Promise.resolve();
+  }
+
+  if (plantUmlLoading == null)
+  {
+    plantUmlLoading = new Promise(function(resolve, reject)
+    {
+      var script = document.createElement('script');
+
+      script.onload = function()
+      {
+        if (typeof mxPlantUmlToDrawio !== 'undefined')
+        {
+          resolve();
+        }
+        else
+        {
+          reject(new Error('drawio-plantuml bundle not loaded'));
+        }
+      };
+
+      script.onerror = function()
+      {
+        plantUmlLoading = null;
+        reject(new Error('drawio-plantuml bundle failed to load'));
+      };
+
+      script.src = PLANTUML_URL;
+      document.head.appendChild(script);
+    });
+  }
+
+  return plantUmlLoading;
+}
+
+function convertPlantUmlToXml(text)
+{
+  return loadPlantUml().then(function()
+  {
+    // Uses the ELK of the page for class, state and component diagrams, as
+    // in draw.io. Throws an Error written for the user (no @startuml, a
+    // family it doesn't convert, a time limit).
+    var xml = mxPlantUmlToDrawio.parseText(text, {});
+    var warnings = mxPlantUmlToDrawio.lastWarnings;
+
+    if (warnings != null && warnings.length > 0)
+    {
+      console.log('[plantuml] warnings', JSON.stringify(warnings));
+    }
+
+    return xml;
+  });
+}
+
+// The CSV import of the viewer bundle on an offscreen graph, with a stand-in
+// for the editor around it: the import reads editor.graph and csvToArray,
+// runs its layouts through executeLayout(s) and reports errors through
+// options.error. The container is in the page while the labels are measured.
+// The orgchart layout needs a bundle the viewer doesn't load (the server
+// turns it away).
+function convertCsvToXml(text)
+{
+  return new Promise(function(resolve, reject)
+  {
+    if (typeof EditorUi === 'undefined' || typeof EditorUi.prototype.doImportCsv !== 'function')
+    {
+      reject(new Error('CSV import not available in this viewer'));
+      return;
+    }
+
+    var graph = Graph.createOffscreenGraph(new Graph(document.createElement('div')).getStylesheet());
+    var ui = Object.create(EditorUi.prototype);
+    var settled = false;
+
+    ui.editor = { graph: graph, csvToArray: Editor.prototype.csvToArray };
+    ui.allowAnimation = false;
+    ui.hideDialog = function() {};
+
+    function done(err, xml)
+    {
+      if (!settled)
+      {
+        settled = true;
+
+        if (graph.container.parentNode != null)
+        {
+          graph.container.parentNode.removeChild(graph.container);
+        }
+
+        if (err != null)
+        {
+          reject((err instanceof Error) ? err : new Error(String(err)));
+        }
+        else
+        {
+          resolve(xml);
+        }
+      }
+    }
+
+    ui.handleError = function(e)
+    {
+      done(e || new Error('CSV import failed'));
+    };
+
+    document.body.appendChild(graph.container);
+
+    try
+    {
+      ui.doImportCsv(text, function()
+      {
+        try
+        {
+          done(null, mxUtils.getXml(new mxCodec().encode(graph.getModel())));
+        }
+        catch (e)
+        {
+          done(e);
+        }
+      }, graph, { error: ui.handleError });
+    }
+    catch (e)
+    {
+      done(e);
+    }
+  });
+}
+
+/**
+ * The draw.io XML of a PlantUML or CSV diagram ('plantuml' or 'csv'). The
+ * tool input and the tool result share one conversion.
+ */
+function convertSourceToXml(format, text)
+{
+  if (lastSourceConversion != null && lastSourceConversion.format === format &&
+      lastSourceConversion.text === text)
+  {
+    return lastSourceConversion.promise;
+  }
+
+  var promise = (format === 'plantuml') ? convertPlantUmlToXml(text) : convertCsvToXml(text);
+
+  lastSourceConversion = { format: format, text: text, promise: promise };
+  promise.catch(function()
+  {
+    if (lastSourceConversion != null && lastSourceConversion.promise === promise)
+    {
+      lastSourceConversion = null;
+    }
+  });
+
+  return promise;
+}
+
+/**
+ * Converts a PlantUML or CSV diagram and shows it. Like a Mermaid result:
+ * the cells of the conversion replace what is shown, and the XML passes
+ * (postLayout, routing, the routing of placed XML) don't run, since the
+ * converters lay the diagram out themselves.
+ */
+function renderSourceDiagram(format, text, layoutOpts)
+{
+  var name = (format === 'plantuml') ? 'PlantUML' : 'CSV';
+  var opts = Object.assign({}, layoutOpts, { postLayout: null, routing: null,
+    autoRoute: false, described: false, replaceMode: true });
+  var render = {};
+
+  sourceRender = render;
+  mermaidPreviewEl.style.display = 'none';
+
+  waitForGraphViewer()
+    .then(whenDocumentLaidOut)
+    .then(function() { return convertSourceToXml(format, text); })
+    .then(function(xml)
+    {
+      if (sourceRender !== render)
+      {
+        return;
+      }
+
+      currentMermaidText = null;
+      currentSourceFormat = name;
+      currentPlantUmlText = (format === 'plantuml') ? text : null;
+      finalizeStreamingView(xml, opts);
+      sourceRender = null;
+    })
+    .catch(function(e)
+    {
+      if (sourceRender !== render)
+      {
+        return;
+      }
+
+      sourceRender = null;
+      showError('Failed to convert ' + name + ' diagram: ' + ((e && e.message) || e));
+    });
+}
+
+// Opens the diagram as #create={...} for its "pop" effect: the cells animate
+// in as draw.io creates the diagram. #R (the raw compressed XML) opens without
+// it and stays for the plain links (the fallback for clients without the app,
+// the tool server). Up to draw.io 32.4.5, a #create link that a host
+// re-encodes on the way to the browser (VS Code: encodeURI(uri.toString(true)),
+// leaving ':' ',' '+' '/' '=' unescaped) made draw.io ask "All changes will be
+// lost!"; the next draw.io release fixes that (drawio-dev 5170e37146,
+// 6ee7e71444). The editor is the server's DRAWIO_BASE_URL (editorLinkBase).
 function generateDrawioEditUrl(xml)
 {
   var encoded = encodeURIComponent(xml);
@@ -1350,7 +2299,187 @@ function generateDrawioEditUrl(xml)
   var base64 = btoa(Array.from(compressed, function(b) { return String.fromCharCode(b); }).join(""));
   var createObj = { type: "xml", compressed: true, data: base64, effect: "pop" };
 
-  return "https://app.diagrams.net/?pv=0&grid=0#create=" + encodeURIComponent(JSON.stringify(createObj));
+  return window.__DRAWIO_EDITOR_URL + "#create=" + encodeURIComponent(JSON.stringify(createObj));
+}
+
+// The diagram the viewer shows (currentXml, so a Mermaid diagram keeps its
+// source) as an uncompressed .drawio file. An <mxGraphModel> is wrapped in
+// the <mxfile><diagram> a .drawio file has; an <mxfile> the model sent is
+// already one. The PNG and SVG exports carry the same file, so draw.io
+// opens them for editing.
+function drawioFileText(xml)
+{
+  if (xml.trim().indexOf("<mxfile") !== 0)
+  {
+    return '<mxfile><diagram name="Page-1" id="page-1">' + xml + "</diagram></mxfile>";
+  }
+
+  return xml;
+}
+
+// The ui/download-file request behind the Export button. The file is
+// diagram.drawio, or selection.drawio (name) when only the marked cells go
+// (exportSubject).
+function drawioFileRequest(xml, name)
+{
+  return { contents: [{ type: "resource", resource:
+    { uri: "file:///" + (name || "diagram") + ".drawio", mimeType: "application/vnd.jgraph.mxfile",
+      text: drawioFileText(xml) } }] };
+}
+
+// The ui/download-file request behind the Export menu's image entries:
+// an SVG goes as text, a PNG (a data URI) as the base64 blob. Both carry the
+// .drawio file (exportPng, exportSvg), so they are named as draw.io names
+// such files, diagram.drawio.png and diagram.drawio.svg (selection.drawio.png
+// and selection.drawio.svg for the marked cells, name).
+function imageFileRequest(format, data, name)
+{
+  var resource = { uri: "file:///" + (name || "diagram") + ".drawio." + format };
+
+  if (format === "png")
+  {
+    resource.mimeType = "image/png";
+    resource.blob = data.substring(data.indexOf(",") + 1);
+  }
+  else
+  {
+    resource.mimeType = "image/svg+xml";
+    resource.text = data;
+  }
+
+  return { contents: [{ type: "resource", resource: resource }] };
+}
+
+// The image formats the Export and Copy menus offer, from what the host
+// declares (caps, its MCP Apps capabilities) and what the browser can do. A
+// host that lacks something gets no entry for it, and an arrow without
+// entries is hidden: no host is recognized by name. Export needs the
+// host's downloadFile; Copy as Image and Copy as SVG need the host to grant
+// clipboardWrite and the browser to write a ClipboardItem. PNG needs a canvas
+// that an SVG with HTML labels doesn't taint (Editor.useCanvasForExport).
+function toolbarMenuFormats(caps, browser)
+{
+  var files = [];
+  var copy = [];
+
+  if (caps != null && caps.downloadFile != null)
+  {
+    if (browser.canvasExport)
+    {
+      files.push("png");
+    }
+
+    files.push("svg");
+  }
+
+  var clipboardGranted = caps != null && caps.sandbox != null &&
+    caps.sandbox.permissions != null && caps.sandbox.permissions.clipboardWrite != null;
+
+  if (clipboardGranted && browser.clipboardItems)
+  {
+    if (browser.canvasExport)
+    {
+      copy.push("png");
+    }
+
+    copy.push("svg");
+  }
+
+  return { export: files, copy: copy };
+}
+
+// The entries of the Export and Copy menus, in draw.io's words (its Edit
+// menu has Copy, Copy as Image, Copy as SVG; its File menu has Export as,
+// with PNG and SVG among the formats; the files are .drawio, PNG, SVG). The
+// first entry does what a click on the button does and is marked as the
+// default; the image formats (formats, from toolbarMenuFormats) follow. A
+// menu without an image format gets no entries, so its arrow stays hidden:
+// the default alone would only repeat the button. While cells are marked
+// (selected), every entry takes only them and says so.
+function toolbarMenuEntries(formats, selected)
+{
+  function entries(defaultEntry, imageFormats, labels)
+  {
+    if (imageFormats.length == 0)
+    {
+      return [];
+    }
+
+    return [defaultEntry].concat(imageFormats.map(function(format)
+    {
+      return { action: format, label: labels[format] };
+    }));
+  }
+
+  if (selected)
+  {
+    return {
+      export: entries({ action: "drawio", label: "Export selection as .drawio", isDefault: true },
+        formats.export, { png: "Export selection as PNG", svg: "Export selection as SVG" }),
+      copy: entries({ action: "xml", label: "Copy selection as XML", isDefault: true },
+        formats.copy, { png: "Copy selection as Image", svg: "Copy selection as SVG" })
+    };
+  }
+
+  return {
+    export: entries({ action: "drawio", label: "Export as .drawio", isDefault: true },
+      formats.export, { png: "Export as PNG", svg: "Export as SVG" }),
+    copy: entries({ action: "xml", label: "Copy as XML", isDefault: true },
+      formats.copy, { png: "Copy as Image", svg: "Copy as SVG" })
+  };
+}
+
+// The tooltips and accessible names of Copy and Export and their arrows,
+// by button id. With nothing marked (count 0) they are those of the HTML:
+// both take the whole diagram. While cells are marked they say that only the
+// marked cells go, and how many.
+function exportButtonTitles(count)
+{
+  if (count == 0)
+  {
+    return {
+      "copy-xml-btn": { title: "Copy diagram XML to clipboard", label: "Copy XML" },
+      "copy-menu-btn": { title: "More ways to copy", label: "More ways to copy" },
+      "export-btn": { title: "Export as a draw.io file", label: "Export" },
+      "export-menu-btn": { title: "More ways to export", label: "More ways to export" }
+    };
+  }
+
+  var shapes = (count == 1) ? "1 shape" : count + " shapes";
+
+  return {
+    "copy-xml-btn": { title: "Copy selection (" + shapes + ") as XML", label: "Copy selection as XML" },
+    "copy-menu-btn": { title: "More ways to copy the selection", label: "More ways to copy the selection" },
+    "export-btn": { title: "Export selection (" + shapes + ") as a draw.io file", label: "Export selection" },
+    "export-menu-btn": { title: "More ways to export the selection", label: "More ways to export the selection" }
+  };
+}
+
+// What Copy as SVG puts on the clipboard for an SVG (svg, its markup;
+// dataUri, the same as a data URI), by MIME type. As draw.io's Copy as SVG
+// does, an <img> as HTML, and image/svg+xml only where the browser writes it
+// (svgType, ClipboardItem.supports: Chrome from 124, not Firefox or Safari),
+// since a ClipboardItem with a type the browser doesn't write fails as a
+// whole. The markup also goes as text, for editors and a browser without
+// the SVG type.
+function svgClipboardTexts(svg, dataUri, svgType)
+{
+  var tag = svg.match(/<svg[^>]*>/);
+  var size = function(name)
+  {
+    var value = (tag != null) ? tag[0].match(new RegExp(' ' + name + '="([0-9.]+)')) : null;
+
+    return (value != null) ? ' ' + name + '="' + Math.round(parseFloat(value[1])) + '"' : '';
+  };
+  var texts = { 'text/html': '<img src="' + dataUri + '"' + size('width') + size('height') + '>',
+    'text/plain': svg };
+
+  if (svgType)
+  {
+    texts['image/svg+xml'] = svg;
+  }
+
+  return texts;
 }
 
 // Injects the ELK layout selector into the round-tripped Mermaid source so a
@@ -1415,6 +2544,62 @@ function withElkRenderer(text)
 }
 
 /**
+ * The page settings of a diagram, from its mxGraphModel node (or null): the
+ * page color (background="#0f172a"), shadow="1" and adaptiveColors. The
+ * viewer's graph has none of them, since it merges only the cells, so the
+ * card shows the page color and the image exports take all three from here
+ * (currentPage).
+ */
+function diagramPage(node)
+{
+  var bg = (node != null) ? node.getAttribute('background') : null;
+
+  return {
+    background: (bg != null && bg != '' && bg != 'none' && bg != 'default') ? bg : null,
+    shadow: node != null && node.getAttribute('shadow') == '1',
+    adaptiveColors: (node != null) ? node.getAttribute('adaptiveColors') : null
+  };
+}
+
+// The page settings of the diagram shown (see applyDiagramBackground)
+var currentPage = diagramPage(null);
+
+/**
+ * Paints the viewer's canvas with the diagram's page background
+ * (mxGraphModel background="#0f172a"), as draw.io does: a dark or blueprint
+ * theme puts light text on its own background, which the viewer's light
+ * card would hide. Without one, the card keeps the host's theme. Keeps the
+ * diagram's page settings in currentPage for the image exports.
+ *
+ * @param {string} xml - mxGraphModel or mxfile XML
+ */
+function applyDiagramBackground(xml)
+{
+  var node = null;
+
+  try
+  {
+    var models = mxUtils.parseXml(xml).getElementsByTagName('mxGraphModel');
+    node = (models.length > 0) ? models[0] : null;
+  }
+  catch (e)
+  {
+    node = null;
+  }
+
+  currentPage = diagramPage(node);
+
+  if (currentPage.background != null)
+  {
+    containerEl.style.setProperty('--viewer-card-bg', currentPage.background);
+  }
+  else
+  {
+    containerEl.style.removeProperty('--viewer-card-bg');
+  }
+}
+
+/**
  * Sets the authoritative diagram XML behind "Open in draw.io" and the
  * "Copy XML" button. Mermaid-derived diagrams are wrapped via the bundle's
  * mxMermaidToDrawio.wrapGroup (same code path drawio-dev uses) so the source
@@ -1436,7 +2621,22 @@ function commitDiagramXml(xml)
 {
   var out = xml;
 
-  if (currentMermaidText != null &&
+  // PlantUML: wrapped in the group draw.io makes on insert, which keeps the
+  // source, so the diagram can be edited as PlantUML in draw.io
+  if (currentPlantUmlText != null && currentMermaidText == null &&
+      typeof mxPlantUmlToDrawio !== 'undefined' &&
+      typeof mxPlantUmlToDrawio.wrapGroup === 'function')
+  {
+    try
+    {
+      out = mxPlantUmlToDrawio.wrapGroup(xml, currentPlantUmlText, null);
+    }
+    catch (e)
+    {
+      out = xml;
+    }
+  }
+  else if (currentMermaidText != null &&
       typeof mxMermaidToDrawio !== 'undefined' &&
       typeof mxMermaidToDrawio.wrapGroup === 'function')
   {
@@ -1450,7 +2650,10 @@ function commitDiagramXml(xml)
       // transparentBounds group starts exactly at (0,0) — without it the
       // padded bounds begin at (-groupPadding,-groupPadding) and draw.io
       // extends the page above/left of the origin on "Open in draw.io".
-      out = mxMermaidToDrawio.wrapGroup(xml, wrapText, null, {normalize: true});
+      // version: stored in mermaidData, so draw.io re-converts the source
+      // with the defaults it was previewed with when it is edited
+      out = mxMermaidToDrawio.wrapGroup(xml, wrapText, null,
+        {normalize: true, version: MERMAID_DEFAULTS_VERSION});
     }
     catch (e)
     {
@@ -1460,12 +2663,2798 @@ function commitDiagramXml(xml)
 
   currentXml = out;
   drawioEditUrl = generateDrawioEditUrl(out);
+  setOpenInAppUrl(drawioEditUrl);
+  // The selection follows the diagram: cells it no longer has are dropped,
+  // and the update below carries what is left
+  refreshSelectionHighlights();
+  scheduleModelContext(xml);
 }
+
+// --- Links out of the sandbox ---
+//
+// The sandbox has no allow-popups, so links open through the host. In ChatGPT,
+// ui/open-link shows a link check that prints the whole URL; for a #create
+// link it is taller than the window, which cuts off its buttons. ChatGPT's
+// window.openai.openExternal trusts the targets in openai/widgetCSP
+// redirect_domains (see the app resource). redirectUrl: false keeps ChatGPT
+// from appending ?redirectUrl=…, which would end up in the #create hash.
+function openUrl(url)
+{
+  if (window.openai != null && typeof window.openai.openExternal === 'function')
+  {
+    try
+    {
+      window.openai.openExternal({ href: url, redirectUrl: false });
+      console.log('[open-link] openExternal', url.length);
+
+      return;
+    }
+    catch (e)
+    {
+      console.log('[open-link] openExternal failed', e && e.message);
+    }
+  }
+
+  app.openLink({ url: url });
+}
+
+// ChatGPT's fullscreen header has its own "Open in draw.io" button. Without a
+// target it opens the component's iframe path on ui.domain, which is Claude's
+// sandbox domain, so it answered "Not Found". It opens the diagram instead.
+function setOpenInAppUrl(url)
+{
+  if (window.openai != null && typeof window.openai.setOpenInAppUrl === 'function')
+  {
+    try
+    {
+      window.openai.setOpenInAppUrl({ href: url });
+    }
+    catch (e)
+    {
+      console.log('[open-link] setOpenInAppUrl failed', e && e.message);
+    }
+  }
+}
+
+// --- The diagram as shown, for the model ---
+//
+// The model only has the arguments it sent. When the viewer shows something
+// else, the model gets the diagram as shown, so a follow-up edits that instead
+// of redrawing from its own input: Mermaid converted to draw.io XML, a layout
+// or routing pass, the user's layout toggle (and the user's own edits, once
+// the viewer has an editor). Plain XML shown as sent isn't repeated. Once
+// sent, every later change is sent too, so the model's copy stays current;
+// the host keeps only the last update and passes it on with the next message.
+
+// Above this size the XML isn't sent: it would crowd the model's context.
+var MODEL_CONTEXT_MAX_CHARS = 60000;
+var modelContextSent = false;
+var routingApplied = false;
+var modelContextTimer = null;
+// The last ui/update-model-context request, settled or not
+var modelContextInFlight = Promise.resolve();
+
+/**
+ * The text the model gets: what the diagram is and how to change it, then
+ * the flat draw.io XML as shown (for Mermaid, the converted cells, not the
+ * wrapper "Open in draw.io" uses). Returns null when the model already has
+ * the diagram (plain XML without a pass, nothing sent before) or the XML is
+ * too large.
+ */
+function modelContextText(xml, mermaidText, layoutState, routed, alreadySent, maxChars, described, layoutKey, sourceFormat)
+{
+  var laidOut = (layoutState === 'vertical' || layoutState === 'horizontal');
+  // The format the diagram was converted from: Mermaid, PlantUML or CSV
+  var converted = (mermaidText != null) ? 'Mermaid' : (sourceFormat || null);
+
+  if (xml == null || xml.length > maxChars ||
+      (converted == null && !laidOut && !routed && !alreadySent))
+  {
+    return null;
+  }
+
+  var what = (converted != null) ? 'your ' + converted + ' diagram converted to draw.io XML' :
+    described ? 'your description laid out as draw.io XML' : 'draw.io XML';
+
+  if (laidOut)
+  {
+    what += ', laid out ' + ((layoutState === 'horizontal') ? 'left to right' : 'top to bottom');
+  }
+
+  if (routed)
+  {
+    what += ', with the connectors routed around the shapes';
+  }
+
+  var how = 'To change it, start from this XML and pass it to create_diagram as xml, without postLayout or routing so the positions stay.';
+
+  if (converted != null)
+  {
+    how = 'Changes ' + converted + ' can express can still be made in the ' + converted + ' source. For others, such as positions or the style of single shapes, ' +
+      'start from this XML and pass it to create_diagram as xml, without postLayout or routing so the positions stay.';
+  }
+
+  // A description is changed where it was written: a new layout of the
+  // whole description keeps the ids. The XML is for what a description
+  // can't say.
+  // With the layout of the result, the shapes a change doesn't touch stay
+  // where they are (shared/semantic/keep.js).
+  if (described)
+  {
+    how = 'To change what it contains, call create_semantic_diagram again with the whole changed description and the same ids' +
+      ((layoutKey != null) ? ', the same row and col for what stays where it is, and layout "' + layoutKey + '". ' : '. ') +
+      'To move or restyle single shapes, start from this XML and pass it to create_diagram as xml, without postLayout or routing so the positions stay.';
+  }
+
+  return 'The draw.io diagram as the user sees it now (' + what + '). ' + how + '\\n\\n' + xml;
+}
+
+// Coalesces the commits of one render (the diagram, then its layout pass).
+// The layout and routing state is taken with the XML: the first commit of a
+// render comes before the layout state is set, and describes the XML before
+// the pass.
+function scheduleModelContext(xml)
+{
+  var mermaidText = currentMermaidText;
+  var sourceFormat = currentSourceFormat;
+  var layoutState = currentLayoutState;
+  var routed = routingApplied;
+  var described = shownFromDescription;
+  var layoutKey = shownFromDescription ? shownLayoutKey : null;
+
+  if (modelContextTimer != null)
+  {
+    clearTimeout(modelContextTimer);
+  }
+
+  // The chip waits for the check of what is shown now
+  hideFixLayoutChip();
+
+  modelContextTimer = setTimeout(function()
+  {
+    modelContextTimer = null;
+
+    // The layout check measures the labels: a web font (Recursive in
+    // Mermaid diagrams) still loading would make them the wrong width
+    whenFontsReady(function()
+    {
+      sendModelContext(xml, mermaidText, layoutState, routed, described, layoutKey, sourceFormat);
+    }, 2000);
+  }, 500);
+}
+
+function whenFontsReady(fn, maxWait)
+{
+  var called = false;
+
+  function once()
+  {
+    if (!called)
+    {
+      called = true;
+      fn();
+    }
+  }
+
+  if (document.fonts != null && document.fonts.ready != null &&
+      typeof document.fonts.ready.then === 'function')
+  {
+    document.fonts.ready.then(once, once);
+    setTimeout(once, maxWait);
+  }
+  else
+  {
+    once();
+  }
+}
+
+// A PNG of the diagram as shown, for hosts that accept images in
+// ui/update-model-context (hostCapabilities.updateModelContext.image): the
+// model can't tell from the XML how wide a label comes out, where draw.io
+// routes a line or what overlaps (#92). Made with draw.io's own client-side
+// export (Editor.prototype.exportToCanvas, in the viewer bundle) on an
+// Editor object without an editor.
+var MODEL_IMAGE_MAX_SIDE = 1568;
+var MODEL_IMAGE_MAX_SCALE = 2;
+var modelImageSeq = 0;
+var modelContextCapsLogged = false;
+
+// ChatGPT shows every context block as an attachment in the message box;
+// until that is tested with an image, it gets the text only.
+function hostAcceptsContextImages(caps, isChatGpt)
+{
+  return !isChatGpt && caps != null && caps.updateModelContext != null &&
+    caps.updateModelContext.image != null;
+}
+
+// The scheme the diagram is painted in: adaptive colors are light-dark()
+// values, so a probe's resolved color says which side is used, whatever set
+// it (the host's color-scheme on the iframe, the system setting).
+function graphUsesDarkScheme(graph)
+{
+  try
+  {
+    var probe = document.createElement('div');
+    probe.style.color = 'light-dark(rgb(1, 2, 3), rgb(4, 5, 6))';
+    graph.container.appendChild(probe);
+    var used = window.getComputedStyle(probe).color;
+    probe.parentNode.removeChild(probe);
+
+    if (used == 'rgb(4, 5, 6)' || used == 'rgb(1, 2, 3)')
+    {
+      return used == 'rgb(4, 5, 6)';
+    }
+  }
+  catch (e)
+  {
+    // falls through
+  }
+
+  return window.matchMedia != null &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+var GENERIC_FONT_FAMILIES = ['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui'];
+var FONT_FALLBACK = 'Helvetica, Arial, sans-serif';
+
+function withGenericFontFallback(family)
+{
+  var names = String(family).split(',');
+
+  for (var i = 0; i < names.length; i++)
+  {
+    var name = names[i].trim().toLowerCase().split('"').join('').split("'").join('');
+
+    if (GENERIC_FONT_FAMILIES.indexOf(name) >= 0)
+    {
+      return family;
+    }
+  }
+
+  return family + ', ' + FONT_FALLBACK;
+}
+
+function addGenericFontFallbacks(svgRoot)
+{
+  var nodes = svgRoot.querySelectorAll('[font-family], [style*="font-family"]');
+
+  for (var i = 0; i < nodes.length; i++)
+  {
+    var node = nodes[i];
+    var attr = node.getAttribute('font-family');
+
+    if (attr != null && attr != '')
+    {
+      node.setAttribute('font-family', withGenericFontFallback(attr));
+    }
+
+    if (node.style != null && node.style.fontFamily != null && node.style.fontFamily != '')
+    {
+      node.style.fontFamily = withGenericFontFallback(node.style.fontFamily);
+    }
+  }
+}
+
+// The viewer repaints in the other scheme when it changes, so the image is
+// sent again (the host keeps only the last update).
+var lastModelImageArgs = null;
+
+if (window.matchMedia != null)
+{
+  var modelImageSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  var onModelImageSchemeChange = function()
+  {
+    if (lastModelImageArgs != null)
+    {
+      console.log('[model-image] color scheme changed, sending again');
+      sendModelContextWithImage.apply(null, lastModelImageArgs);
+    }
+  };
+
+  if (typeof modelImageSchemeQuery.addEventListener === 'function')
+  {
+    modelImageSchemeQuery.addEventListener('change', onModelImageSchemeChange);
+  }
+}
+
+// Calls back with { data, width, height, ms } (data: base64 PNG without the
+// data: prefix) or null. Remote images are loaded with CORS and inlined; one
+// that can't be (no CORS) is left out of the image instead of tainting it.
+function renderModelContextImage(graph, callback)
+{
+  var t0 = Date.now();
+  var done = false;
+
+  function finish(result, reason)
+  {
+    if (!done)
+    {
+      done = true;
+
+      if (result == null)
+      {
+        console.log('[model-image] not rendered', reason);
+      }
+
+      callback(result);
+    }
+  }
+
+  if (graph == null || typeof Editor === 'undefined' ||
+      typeof Editor.prototype.exportToCanvas !== 'function')
+  {
+    finish(null, 'no graph or export');
+    return;
+  }
+
+  try
+  {
+    var editor = Object.create(Editor.prototype);
+    editor.graph = graph;
+    // An SVG image can't use the page's web fonts (Recursive of Mermaid
+    // diagrams), and without a generic fallback their labels came out in Times.
+    editor.convertImages = function(svgRoot, cb, cache, conv)
+    {
+      addGenericFontFallbacks(svgRoot);
+      Editor.prototype.convertImages.call(this, svgRoot, cb, cache, conv);
+    };
+    var vs = graph.view.scale;
+    var b = graph.getGraphBounds();
+    var w = b.width / vs;
+    var h = b.height / vs;
+
+    if (!(w > 0 && h > 0))
+    {
+      finish(null, 'empty');
+      return;
+    }
+
+    var scale = Math.min(MODEL_IMAGE_MAX_SCALE, MODEL_IMAGE_MAX_SIDE / (Math.max(w, h) + 16));
+    var dark = graphUsesDarkScheme(graph);
+    // No proxy: the editor's converter sends remote images it can't load with
+    // CORS through draw.io's image proxy.
+    var converter = { convert: function(src) { return src; } };
+
+    // (callback, width, imageCache, background, error, limitHeight,
+    // ignoreSelection, scale, transparentBackground, addShadow, converter,
+    // graph, border, noCrop, grid, theme)
+    editor.exportToCanvas(function(canvas)
+    {
+      try
+      {
+        var uri = canvas.toDataURL('image/png');
+        finish({ data: uri.substring(uri.indexOf(',') + 1),
+          width: canvas.width, height: canvas.height, ms: Date.now() - t0 });
+      }
+      catch (e)
+      {
+        finish(null, 'toDataURL ' + (e && e.message));
+      }
+    }, null, null, null, function(e)
+    {
+      finish(null, 'export ' + (e && (e.message || e.type)));
+    }, false, true, scale, false, false, converter, graph, 8, false, false,
+      dark ? 'dark' : null);
+  }
+  catch (e)
+  {
+    finish(null, 'exception ' + (e && e.message));
+  }
+}
+
+// The layout check: what the rendering shows and the XML doesn't, measured
+// in the viewer, as text for the model (every host that takes model context
+// gets it, the image only some): labels that don't fit their shapes, labelled
+// shapes on each other, labels on labels or shapes, connectors through
+// shapes, and what goes wrong with a connector itself (edgeLayoutIssues), in
+// one line per edge. Sizes in diagram units. It leaves out what overlaps by
+// design (unlabelled shapes, frames, sequence messages across lifelines,
+// lines that aren't connected at both ends); the rules were tuned on ~600
+// generated and hand-made diagrams, where what was left were real defects.
+var LAYOUT_CHECK_MAX_ITEMS = 20;
+var LAYOUT_CHECK_MAX_CELLS = 400;
+
+function plainLabel(graph, cell)
+{
+  var label = graph.getLabel(cell);
+  var text = (label == null) ? '' : String(label);
+
+  if (graph.isHtmlLabel(cell) && text.indexOf('<') >= 0)
+  {
+    try
+    {
+      // DOMParser runs no scripts and loads no images
+      text = new DOMParser().parseFromString(text, 'text/html').body.textContent || '';
+    }
+    catch (e)
+    {
+      // keeps the markup
+    }
+  }
+
+  text = text.split(String.fromCharCode(10)).join(' ').trim();
+
+  return (text.length > 40) ? text.substring(0, 37) + '...' : text;
+}
+
+function reportCellName(graph, cell)
+{
+  var text = plainLabel(graph, cell);
+
+  return (text != '') ? '"' + text + '" (id ' + cell.id + ')' : 'id ' + cell.id;
+}
+
+function reportShortName(graph, cell)
+{
+  if (cell == null)
+  {
+    return 'nothing';
+  }
+
+  var text = plainLabel(graph, cell);
+
+  return (text != '') ? '"' + text + '"' : 'id ' + cell.id;
+}
+
+function reportEdgeName(graph, edge)
+{
+  var model = graph.getModel();
+  var text = plainLabel(graph, edge);
+
+  return 'The edge ' + ((text != '') ? '"' + text + '" ' : '') + '(id ' + edge.id + ') from ' +
+    reportShortName(graph, model.getTerminal(edge, true)) + ' to ' +
+    reportShortName(graph, model.getTerminal(edge, false));
+}
+
+// The connectors the layout check follows: connected at both ends, not a
+// sequence message (they cross the lifelines between their ends), not
+// curved (its points are control points, not the line), and not a line
+// between unlabelled anchors (sankey flows, git branches, chart axes)
+function layoutCheckedConnector(graph, edge, style)
+{
+  var model = graph.getModel();
+  var src = model.getTerminal(edge, true);
+  var tgt = model.getTerminal(edge, false);
+
+  return src != null && tgt != null && style.edgeStyle != 'sequenceEdgeStyle' &&
+    mxUtils.getValue(style, 'curved', 0) != 1 && (layoutCheckAnchor(graph, src) || layoutCheckAnchor(graph, tgt));
+}
+
+// A shape with a label, or one that holds a labelled shape (a card whose
+// text is in boxes of its own), as opposed to a dot or a bar
+function layoutCheckAnchor(graph, cell)
+{
+  var model = graph.getModel();
+  var st = graph.view.getState(cell);
+
+  if (graph.getLabel(cell) != '')
+  {
+    return true;
+  }
+
+  if (st == null || !model.isVertex(cell))
+  {
+    return false;
+  }
+
+  for (var id in model.cells)
+  {
+    var c = model.cells[id];
+    var cs = (c != cell && model.isVertex(c) && !model.isEdge(model.getParent(c))) ? graph.view.getState(c) : null;
+
+    if (cs != null && graph.getLabel(c) != '' && (model.isAncestor(cell, c) || (cs.x >= st.x && cs.y >= st.y &&
+      cs.x + cs.width <= st.x + st.width && cs.y + cs.height <= st.y + st.height)))
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function reportOtherEdgeName(graph, edge)
+{
+  var text = plainLabel(graph, edge);
+
+  return 'the edge ' + ((text != '') ? '"' + text + '" ' : '') + '(id ' + edge.id + ')';
+}
+
+// What the layout check finds on edges, besides crossings: an arrowhead
+// without room (its last piece of line too short), small steps in a line,
+// lines along the border of a container or in a narrow gap between two,
+// lines on top of each other, and edge labels on a container's border, on
+// another edge's line or turned. Returns [{ edge, kind, text }], in the
+// order of the edges.
+function edgeLayoutIssues(graph)
+{
+  var model = graph.getModel();
+  var view = graph.view;
+  var s = view.scale || 1;
+  var edges = [];
+  var vertices = [];
+  var frames = [];
+  var found = [];
+  var seen = 0;
+
+  function u(px)
+  {
+    return Math.round(px / s);
+  }
+
+  function len(g)
+  {
+    return Math.abs(g.q.x - g.p.x) + Math.abs(g.q.y - g.p.y);
+  }
+
+  // The pieces of line as drawn: points less than half a unit apart are one
+  // point (draw.io skips them for the direction of an arrowhead), and
+  // pieces in one direction are one piece
+  function segments(state)
+  {
+    var pts = [];
+    var result = [];
+
+    for (var k = 0; k < state.absolutePoints.length; k++)
+    {
+      var p = state.absolutePoints[k];
+      var prev = pts[pts.length - 1];
+
+      if (p != null && (prev == null || Math.abs(p.x - prev.x) >= 0.5 * s || Math.abs(p.y - prev.y) >= 0.5 * s))
+      {
+        pts.push(p);
+      }
+    }
+
+    for (var k = 1; k < pts.length; k++)
+    {
+      var g = { p: pts[k - 1], q: pts[k] };
+      var last = result[result.length - 1];
+
+      g.vert = Math.abs(g.p.x - g.q.x) < 0.5;
+      g.hor = Math.abs(g.p.y - g.q.y) < 0.5;
+
+      if (last != null && ((g.vert && last.vert && (g.q.y - g.p.y) * (last.q.y - last.p.y) > 0) ||
+        (g.hor && last.hor && (g.q.x - g.p.x) * (last.q.x - last.p.x) > 0)))
+      {
+        last.q = g.q;
+        g = last;
+      }
+      else
+      {
+        result.push(g);
+      }
+
+      g.len = len(g);
+    }
+
+    return result;
+  }
+
+  // Does the segment touch the box (Liang-Barsky)?
+  function hits(p, q, r)
+  {
+    var dx = q.x - p.x, dy = q.y - p.y, t0 = 0, t1 = 1;
+    var P = [-dx, dx, -dy, dy];
+    var Q = [p.x - r.x, r.x + r.w - p.x, p.y - r.y, r.y + r.h - p.y];
+
+    if (r.w <= 0 || r.h <= 0) return false;
+
+    for (var i = 0; i < 4; i++)
+    {
+      if (P[i] == 0)
+      {
+        if (Q[i] < 0) return false;
+      }
+      else
+      {
+        var t = Q[i] / P[i];
+
+        if (P[i] < 0)
+        {
+          if (t > t1) return false;
+          if (t > t0) t0 = t;
+        }
+        else
+        {
+          if (t < t0) return false;
+          if (t < t1) t1 = t;
+        }
+      }
+    }
+
+    return t0 <= t1;
+  }
+
+  // How far two axis-parallel segments run on top of each other
+  function shared(a, b)
+  {
+    if (a.vert && b.vert && Math.abs(a.p.x - b.p.x) < 1.5 * s)
+    {
+      return Math.min(Math.max(a.p.y, a.q.y), Math.max(b.p.y, b.q.y)) -
+        Math.max(Math.min(a.p.y, a.q.y), Math.min(b.p.y, b.q.y));
+    }
+
+    if (a.hor && b.hor && Math.abs(a.p.y - b.p.y) < 1.5 * s)
+    {
+      return Math.min(Math.max(a.p.x, a.q.x), Math.max(b.p.x, b.q.x)) -
+        Math.max(Math.min(a.p.x, a.q.x), Math.min(b.p.x, b.q.x));
+    }
+
+    return 0;
+  }
+
+  // Lines of one look: color, width and dash (arrowheads are only at the
+  // ends, so lines that differ in them still read as one where they meet)
+  function looksSame(a, b)
+  {
+    return String(a.strokeColor) == String(b.strokeColor) &&
+      (parseFloat(a.strokeWidth) || 1) == (parseFloat(b.strokeWidth) || 1) && (a.dashed == 1) == (b.dashed == 1);
+  }
+
+  function report(e, kind, text)
+  {
+    found.push({ edge: e.cell, kind: kind, text: text });
+  }
+
+  for (var id in model.cells)
+  {
+    var cell = model.cells[id];
+    var state = view.getState(cell);
+
+    if (state == null || cell == model.getRoot() || model.getParent(cell) == model.getRoot() ||
+      !graph.isCellVisible(cell))
+    {
+      continue;
+    }
+
+    if (++seen > LAYOUT_CHECK_MAX_CELLS)
+    {
+      break;
+    }
+
+    if (model.isEdge(cell))
+    {
+      if (state.absolutePoints != null && state.absolutePoints.length > 1 &&
+        layoutCheckedConnector(graph, cell, state.style))
+      {
+        edges.push({ cell: cell, style: state.style, pts: state.absolutePoints, segs: segments(state),
+          text: state.text });
+      }
+    }
+    else if (model.isVertex(cell) && !model.isEdge(model.getParent(cell)))
+    {
+      vertices.push(state);
+    }
+  }
+
+  // Frames: containers and shapes drawn around smaller shapes, with an
+  // outline whose sides are the bounds
+  for (var i = 0; i < vertices.length; i++)
+  {
+    var a = vertices[i];
+    var perimeter = a.style.perimeter;
+    var square = perimeter == null || perimeter == 'rectanglePerimeter' ||
+      (typeof mxPerimeter !== 'undefined' && perimeter == mxPerimeter.RectanglePerimeter);
+
+    if (!square || mxUtils.getValue(a.style, 'strokeColor', 'none') == 'none' || a.style.shape == 'image' ||
+      a.style.shape == 'text')
+    {
+      continue;
+    }
+
+    for (var j = 0; j < vertices.length; j++)
+    {
+      var b = vertices[j];
+
+      if (b != a && (model.getParent(b.cell) == a.cell || (b.x >= a.x && b.y >= a.y &&
+        b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height &&
+        4 * b.width * b.height < a.width * a.height)))
+      {
+        frames.push({ cell: a.cell, x: a.x, y: a.y, w: a.width, h: a.height });
+        break;
+      }
+    }
+  }
+
+  function inside(f, g)
+  {
+    return g.x >= f.x && g.y >= f.y && g.x + g.w <= f.x + f.w && g.y + g.h <= f.y + f.h;
+  }
+
+  for (var i = 0; i < edges.length; i++)
+  {
+    var e = edges[i];
+    var sg = e.segs;
+    var tgt = model.getTerminal(e.cell, false);
+
+    if (sg.length == 0)
+    {
+      continue;
+    }
+
+    // An arrowhead takes its direction from the piece of line it sits on:
+    // shorter than the arrowhead, it points along the side or over the bend
+    var sw = parseFloat(mxUtils.getValue(e.style, 'strokeWidth', 1)) || 1;
+    var ends = [{ key: 'endArrow', size: 'endSize', g: sg[sg.length - 1], k: sg.length - 1,
+      term: model.getTerminal(e.cell, false), text: 'ends with only ' },
+      { key: 'startArrow', size: 'startSize', g: sg[0], k: 0, term: model.getTerminal(e.cell, true),
+      text: 'starts with only ' }];
+    var short = {};
+
+    for (var k = 0; k < ends.length && sg.length > 1; k++)
+    {
+      // (from half its length on, it reads)
+      var need = (parseFloat(mxUtils.getValue(e.style, ends[k].size, 6)) + sw) * s / 2;
+
+      if (mxUtils.getValue(e.style, ends[k].key, 'none') != 'none' && ends[k].g.len < need && short[ends[k].k] == null)
+      {
+        short[ends[k].k] = 1;
+        report(e, 'arrow', ends[k].text + (Math.round(ends[k].g.len / s * 10) / 10) + ' of straight line at ' +
+          reportShortName(graph, ends[k].term) + ', too short for its arrowhead');
+      }
+    }
+
+    // A step of a unit or two: on a rounded line its two corners make an S,
+    // on a square one it shows from 1.5
+    var minStep = ((mxUtils.getValue(e.style, 'rounded', 0) == 1) ? 1 : 1.5) * s;
+
+    for (var k = 0; k < sg.length; k++)
+    {
+      if (sg.length > 1 && sg[k].len >= minStep && sg[k].len < 3 * s && short[k] == null)
+      {
+        report(e, 'step', 'has a step of ' + (Math.round(sg[k].len / s * 10) / 10) + ' in its line ' +
+          ((k == 0) ? 'at its start' : ((k == sg.length - 1) ? 'at its end' : 'between two bends')));
+        break;
+      }
+    }
+
+    // Along a frame's border, or in a narrow gap between two frames side by side
+    var along = {};
+    var gaps = {};
+
+    for (var k = 0; k < sg.length; k++)
+    {
+      var g = sg[k];
+
+      if ((!g.vert && !g.hor) || g.len < 20 * s)
+      {
+        continue;
+      }
+
+      var at = g.vert ? g.p.x : g.p.y;
+      var lo = g.vert ? Math.min(g.p.y, g.q.y) : Math.min(g.p.x, g.q.x);
+      var hi = g.vert ? Math.max(g.p.y, g.q.y) : Math.max(g.p.x, g.q.x);
+      var beside = [];
+
+      for (var f = 0; f < frames.length; f++)
+      {
+        var fr = frames[f];
+        var from = g.vert ? fr.x : fr.y;
+        var to = from + (g.vert ? fr.w : fr.h);
+        var flo = g.vert ? fr.y : fr.x;
+        var fhi = flo + (g.vert ? fr.h : fr.w);
+
+        if (Math.min(hi, fhi) - Math.max(lo, flo) < 20 * s)
+        {
+          continue;
+        }
+
+        var d = Math.min(Math.abs(at - from), Math.abs(at - to));
+
+        if (d <= 4 * s && along[fr.cell.id] == null)
+        {
+          along[fr.cell.id] = 1;
+          report(e, 'border', ((d < 1 * s) ? 'runs on the border of ' : 'runs along the border of ') +
+            reportCellName(graph, fr.cell) + ((d < 1 * s) ? '' : ', ' + u(d) + ' away'));
+        }
+
+        if (at > to || at < from)
+        {
+          beside.push({ fr: fr, side: (at > to) ? to : from, left: at > to });
+        }
+      }
+
+      for (var m = 0; m < beside.length; m++)
+      {
+        for (var n = 0; n < beside.length; n++)
+        {
+          var A = beside[m], B = beside[n];
+          var gap = B.side - A.side;
+
+          if (A.left && !B.left && gap < 30 * s && !inside(A.fr, B.fr) && !inside(B.fr, A.fr) &&
+            gaps[A.fr.cell.id + ' ' + B.fr.cell.id] == null)
+          {
+            gaps[A.fr.cell.id + ' ' + B.fr.cell.id] = 1;
+            report(e, 'gap', 'runs in the gap of ' + u(gap) + ' between the borders of ' +
+              reportCellName(graph, A.fr.cell) + ' and ' + reportCellName(graph, B.fr.cell));
+          }
+        }
+      }
+    }
+
+    // On top of another edge: one hides the other, or both join the same two
+    // shapes. Lines of one look that meet on their way (a bus, a merge into
+    // one point, the trunk of a tree) are drawn so on purpose.
+    for (var j = i + 1; j < edges.length; j++)
+    {
+      var o = edges[j];
+      var run = 0;
+
+      for (var k = 0; k < sg.length; k++)
+      {
+        for (var m = 0; m < o.segs.length; m++)
+        {
+          run += Math.max(0, shared(sg[k], o.segs[m]));
+        }
+      }
+
+      if (run <= 10 * s)
+      {
+        continue;
+      }
+
+      var es = model.getTerminal(e.cell, true), et = model.getTerminal(e.cell, false);
+      var os = model.getTerminal(o.cell, true), ot = model.getTerminal(o.cell, false);
+      var merge = looksSame(e.style, o.style) && !((es == os && et == ot) || (es == ot && et == os));
+
+      if (!merge)
+      {
+        report(e, 'overlap', 'runs on top of ' + reportOtherEdgeName(graph, o.cell) + ' for ' + u(run));
+      }
+    }
+
+    // The label: turned, on a frame's border or on another edge's line
+    var bb = (e.text != null && plainLabel(graph, e.cell) != '') ? e.text.boundingBox : null;
+
+    if (bb == null || bb.width <= 4 * s || bb.height <= 4 * s)
+    {
+      continue;
+    }
+
+    if (mxUtils.getValue(e.style, 'horizontal', 1) == 0)
+    {
+      report(e, 'turned', 'has a turned label (horizontal=0) that covers ' + u(Math.max(bb.width, bb.height)) +
+        ' of its line');
+    }
+
+    // (the box has the spacing around the text)
+    var r = { x: bb.x + 2 * s, y: bb.y + 2 * s, w: bb.width - 4 * s, h: bb.height - 4 * s };
+
+    for (var f = 0; f < frames.length; f++)
+    {
+      var fr = frames[f];
+
+      if (hits({ x: fr.x, y: fr.y }, { x: fr.x, y: fr.y + fr.h }, r) ||
+        hits({ x: fr.x + fr.w, y: fr.y }, { x: fr.x + fr.w, y: fr.y + fr.h }, r) ||
+        hits({ x: fr.x, y: fr.y }, { x: fr.x + fr.w, y: fr.y }, r) ||
+        hits({ x: fr.x, y: fr.y + fr.h }, { x: fr.x + fr.w, y: fr.y + fr.h }, r))
+      {
+        report(e, 'labelBorder', 'has its label on the border of ' + reportCellName(graph, fr.cell));
+        break;
+      }
+    }
+
+    for (var j = 0; j < edges.length; j++)
+    {
+      var o = edges[j];
+      var hit = false;
+
+      for (var m = 0; m < o.segs.length && o != e && !hit; m++)
+      {
+        var q = o.segs[m];
+        var own = false;
+
+        // (where the other edge runs on this one, it is this line)
+        for (var k = 0; k < sg.length && !own; k++)
+        {
+          own = shared(sg[k], q) > 0;
+        }
+
+        hit = !own && hits(q.p, q.q, r);
+      }
+
+      if (hit)
+      {
+        report(e, 'labelLine', 'has its label on the line of ' + reportOtherEdgeName(graph, o.cell));
+        break;
+      }
+    }
+  }
+
+  return found;
+}
+
+// Returns { text, count } or null.
+function layoutCheck(graph)
+{
+  if (graph == null)
+  {
+    return null;
+  }
+
+  var model = graph.getModel();
+  var view = graph.view;
+  var s = view.scale || 1;
+  var tol = 2 * s;
+  var items = [];
+  var leaves = [];
+  var labels = [];
+  var seen = 0;
+
+  function u(px)
+  {
+    return Math.round(px / s);
+  }
+
+  function overlap(a, b, min)
+  {
+    var w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    var h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    min = (min != null) ? min : tol;
+
+    return (w > min && h > min) ? { w: w, h: h } : null;
+  }
+
+  function contains(a, b)
+  {
+    return a.x <= b.x + tol && a.y <= b.y + tol && a.x + a.w >= b.x + b.w - tol && a.y + a.h >= b.y + b.h - tol;
+  }
+
+  function related(a, b)
+  {
+    return a == b || model.isAncestor(a, b) || model.isAncestor(b, a);
+  }
+
+  function owner(cell)
+  {
+    // the edge of an edge label cell
+    return model.isEdge(model.getParent(cell)) ? model.getParent(cell) : cell;
+  }
+
+  function isTextLike(style)
+  {
+    return style.shape == 'text' || (mxUtils.getValue(style, 'fillColor', 'none') == 'none' &&
+      mxUtils.getValue(style, 'strokeColor', 'none') == 'none' && style.shape != 'image' &&
+      String(style.shape || '').indexOf('mxgraph.') != 0);
+  }
+
+  function vertexChildren(cell)
+  {
+    var n = 0;
+
+    for (var i = 0; i < model.getChildCount(cell); i++)
+    {
+      if (model.isVertex(model.getChildAt(cell, i))) n++;
+    }
+
+    return n;
+  }
+
+  for (var id in model.cells)
+  {
+    var cell = model.cells[id];
+    var state = view.getState(cell);
+
+    if (state == null || cell == model.getRoot() || model.getParent(cell) == model.getRoot() ||
+      !graph.isCellVisible(cell))
+    {
+      continue;
+    }
+
+    if (++seen > LAYOUT_CHECK_MAX_CELLS)
+    {
+      break;
+    }
+
+    var bb = (state.text != null && plainLabel(graph, cell) != '') ? state.text.boundingBox : null;
+    var isVertex = model.isVertex(cell) && !model.isEdge(model.getParent(cell));
+    var style = state.style;
+    var children = isVertex ? vertexChildren(cell) : 0;
+    var textLike = isVertex && isTextLike(style);
+    var inside = isVertex && !textLike && children == 0 &&
+      mxUtils.getValue(style, 'labelPosition', 'center') == 'center' &&
+      mxUtils.getValue(style, 'verticalLabelPosition', 'middle') == 'middle';
+
+    if (bb != null && bb.width > 0 && bb.height > 0)
+    {
+      labels.push({ cell: cell, r: { x: bb.x, y: bb.y, w: bb.width, h: bb.height }, inside: inside, container: children > 0 });
+    }
+
+    if (!isVertex)
+    {
+      continue;
+    }
+
+    if (children == 0 && !textLike)
+    {
+      // A lifeline is its head: the line below it is crossed by design
+      var lh = (style.shape == 'umlLifeline') ?
+        Math.min(state.height, parseFloat(mxUtils.getValue(style, 'size', 40)) * s) : state.height;
+      leaves.push({ cell: cell, r: { x: state.x, y: state.y, w: state.width, h: lh },
+        labeled: plainLabel(graph, cell) != '' });
+    }
+
+    // (not on lines drawn as thin shapes)
+    if (bb != null && inside && style.shape != 'image' && state.width > 8 * s && state.height > 8 * s &&
+      mxUtils.getValue(style, 'overflow', 'visible') == 'visible' &&
+      mxUtils.getValue(style, 'rotation', 0) == 0 && mxUtils.getValue(style, 'horizontal', 1) == 1)
+    {
+      var dw = bb.width - state.width;
+      var dh = bb.height - state.height;
+
+      if (dw > tol || dh > tol)
+      {
+        items.push('The label of ' + reportCellName(graph, cell) + ' is ' +
+          ((dw > tol) ? u(dw) + ' wider' : '') + ((dw > tol && dh > tol) ? ' and ' : '') +
+          ((dh > tol) ? u(dh) + ' taller' : '') + ' than its shape (' + u(state.width) + ' x ' +
+          u(state.height) + ').');
+      }
+    }
+  }
+
+  var crossings = [];
+  var edgeIssues = [];
+
+  try
+  {
+    edgesCrossShapes(graph, crossings);
+  }
+  catch (e)
+  {
+    console.log('[layout-check] crossings failed', e && e.message);
+  }
+
+  try
+  {
+    edgeIssues = edgeLayoutIssues(graph);
+  }
+  catch (e)
+  {
+    console.log('[layout-check] edge rules failed', e && e.message);
+  }
+
+  // One line per edge, with everything found on it: a single misplaced line
+  // gave up to ten (a crossing per shape, its arrowhead, its label), and the
+  // count on the chip is the number of lines
+  var byEdge = [];
+  var edgeIndex = {};
+
+  function edgeEntry(edge)
+  {
+    if (edgeIndex[edge.id] == null)
+    {
+      edgeIndex[edge.id] = byEdge.length;
+      byEdge.push({ edge: edge, through: [], issues: [] });
+    }
+
+    return byEdge[edgeIndex[edge.id]];
+  }
+
+  for (var c = 0; c < crossings.length; c++)
+  {
+    edgeEntry(crossings[c].edge).through.push((crossings[c].label ? 'the label of ' : '') +
+      reportCellName(graph, crossings[c].cell));
+  }
+
+  for (var c = 0; c < edgeIssues.length; c++)
+  {
+    edgeEntry(edgeIssues[c].edge).issues.push(edgeIssues[c].text);
+  }
+
+  for (var c = 0; c < byEdge.length; c++)
+  {
+    var through = byEdge[c].through;
+    var parts = (through.length == 0) ? [] : ['runs through ' + ((through.length == 1) ? through[0] :
+      through.slice(0, through.length - 1).join(', ') + ' and ' + through[through.length - 1])];
+
+    items.push(reportEdgeName(graph, byEdge[c].edge) + ' ' + parts.concat(byEdge[c].issues).join('; ') + '.');
+  }
+
+  for (var i = 0; i < leaves.length; i++)
+  {
+    for (var j = i + 1; j < leaves.length; j++)
+    {
+      var a = leaves[i];
+      var b = leaves[j];
+
+      // Unlabelled shapes overlap by design: walls and doors, chairs at a
+      // table, the bands and cells behind a chart
+      if (!a.labeled || !b.labeled)
+      {
+        continue;
+      }
+
+      var o = overlap(a.r, b.r);
+
+      if (o != null && !related(a.cell, b.cell) && !contains(a.r, b.r) && !contains(b.r, a.r))
+      {
+        items.push('The shapes ' + reportCellName(graph, a.cell) + ' and ' + reportCellName(graph, b.cell) +
+          ' overlap by ' + u(o.w) + ' x ' + u(o.h) + '.');
+      }
+    }
+  }
+
+  // Labels outside a shape (edge labels, icon names, free text) on other
+  // labels or on shapes; labels inside overlapping shapes are reported above
+  for (var i = 0; i < labels.length; i++)
+  {
+    var la = labels[i];
+
+    if (la.container)
+    {
+      continue;
+    }
+
+    for (var j = i + 1; j < labels.length; j++)
+    {
+      var lb = labels[j];
+
+      if (lb.container || (la.inside && lb.inside) || related(owner(la.cell), owner(lb.cell)))
+      {
+        continue;
+      }
+
+      // (a few pixels are the line height, not text on text)
+      if (overlap(la.r, lb.r, 4 * s) != null)
+      {
+        items.push('The labels of ' + reportCellName(graph, owner(la.cell)) + ' and ' +
+          reportCellName(graph, owner(lb.cell)) + ' overlap.');
+      }
+    }
+
+    if (la.inside)
+    {
+      continue;
+    }
+
+    var own = owner(la.cell);
+    var src = model.isEdge(own) ? model.getTerminal(own, true) : null;
+    var tgt = model.isEdge(own) ? model.getTerminal(own, false) : null;
+    var ownState = model.isVertex(own) ? view.getState(own) : null;
+
+    for (var k = 0; k < leaves.length; k++)
+    {
+      var leaf = leaves[k];
+
+      // Unlabelled shapes are backgrounds (bands, chart cells), and a label
+      // inside a much larger shape sits in a frame (a subnet, an alt block)
+      if (!leaf.labeled || related(leaf.cell, own) || leaf.cell == src || leaf.cell == tgt ||
+        leaf.r.w * leaf.r.h > 16 * la.r.w * la.r.h)
+      {
+        continue;
+      }
+
+      // a shape drawn behind the labelled shape (a background band)
+      if (ownState != null && contains(leaf.r, { x: ownState.x, y: ownState.y, w: ownState.width, h: ownState.height }))
+      {
+        continue;
+      }
+
+      if (overlap(la.r, leaf.r) != null)
+      {
+        items.push('The label of ' + reportCellName(graph, own) + ' lies on the shape ' +
+          reportCellName(graph, leaf.cell) + '.');
+      }
+    }
+  }
+
+  if (items.length == 0)
+  {
+    return { count: 0, text: 'Layout check of the diagram as rendered: no problems found. Labels fit ' +
+      'their shapes, no shapes or labels overlap, and no edge runs through a shape, along a border or on ' +
+      'another edge.' };
+  }
+
+  var more = items.length - LAYOUT_CHECK_MAX_ITEMS;
+
+  // The model acts on the list only when asked to; offering once keeps an
+  // unrelated next request from turning into a round of diagram fixes
+  return { count: items.length, text: 'Layout check of the diagram as rendered (' + items.length +
+    ((items.length == 1) ? ' problem' : ' problems') + ', sizes in diagram units). When you next change ' +
+    'this diagram, fix these as well; if the user asks for something else, offer once to fix them.\\n- ' +
+    items.slice(0, LAYOUT_CHECK_MAX_ITEMS).join('\\n- ') + ((more > 0) ? '\\n- and ' + more + ' more.' : '') };
+}
+
+function safeLayoutCheck(graph)
+{
+  try
+  {
+    var t0 = Date.now();
+    var report = layoutCheck(graph);
+
+    if (report != null)
+    {
+      console.log('[layout-check] ' + report.count + ' problem(s) in ' + (Date.now() - t0) + ' ms');
+    }
+
+    return report;
+  }
+  catch (e)
+  {
+    console.log('[layout-check] failed', e && e.message);
+
+    return null;
+  }
+}
+
+// --- Layout issues: a toolbar chip that asks the model for a fix ---
+//
+// Model context reaches the model only with the user's next message. When
+// the layout check finds something, a chip in the toolbar offers to send
+// that message (ui/message, ChatGPT's sendFollowUpMessage): the click starts
+// the model's turn, with the image and the check already in its context.
+// Only a click sends it: a message of its own would start a turn the user
+// didn't ask for, and after each fix the check would send the next one.
+// The chip shows only with something to fix, and follows what is shown: a
+// layout toggle hides it until the check of the new layout, and each layout
+// of the toggle is asked about once.
+var layoutIssueCount = 0;
+var fixLayoutSending = false;
+// The layout states ('none', 'vertical', 'horizontal') already asked about
+var fixLayoutAskedFor = {};
+var FIX_LAYOUT_MESSAGE = 'Fix the layout issues the draw.io viewer found in this diagram.';
+
+function hostSendsMessages()
+{
+  var caps = app.getHostCapabilities();
+
+  return (caps != null && caps.message != null) ||
+    (window.openai != null && typeof window.openai.sendFollowUpMessage === 'function');
+}
+
+function fixLayoutIssueText(count)
+{
+  return count + ' layout ' + ((count == 1) ? 'issue' : 'issues');
+}
+
+// Short, since its label is the first to go when the toolbar is tight
+function fixLayoutLabel(count)
+{
+  return 'Fix ' + count + ((count == 1) ? ' issue' : ' issues');
+}
+
+function updateFixLayoutChip(report)
+{
+  layoutIssueCount = (report != null) ? report.count : 0;
+
+  if (fixLayoutBtn == null)
+  {
+    return;
+  }
+
+  if (layoutIssueCount > 0 && !fixLayoutAskedFor[currentLayoutState] && !fixLayoutSending &&
+      hostSendsMessages())
+  {
+    var issues = fixLayoutIssueText(layoutIssueCount);
+    document.getElementById('fix-layout-label').textContent = fixLayoutLabel(layoutIssueCount);
+    fixLayoutBtn.title = 'The viewer found ' + issues + ' in this diagram (labels that ' +
+      'overflow their shapes, overlaps, lines through shapes). Click to ask for a fix.';
+    fixLayoutBtn.setAttribute('aria-label', 'Fix ' + issues);
+    fixLayoutBtn.disabled = false;
+    fixLayoutBtn.style.display = '';
+    console.log('[fix-layout] chip shown', layoutIssueCount);
+  }
+  else
+  {
+    fixLayoutBtn.style.display = 'none';
+  }
+}
+
+function hideFixLayoutChip()
+{
+  layoutIssueCount = 0;
+
+  if (fixLayoutBtn != null)
+  {
+    fixLayoutBtn.style.display = 'none';
+  }
+}
+
+// Resolves true when the host took the message
+function sendFixLayoutMessage(text)
+{
+  var caps = app.getHostCapabilities();
+
+  if (caps != null && caps.message != null)
+  {
+    return app.sendMessage({ role: 'user', content: [{ type: 'text', text: text }] }).then(function(result)
+    {
+      return !(result != null && result.isError);
+    }, function(e)
+    {
+      console.log('[fix-layout] send failed', e && e.message);
+
+      return false;
+    });
+  }
+
+  if (window.openai != null && typeof window.openai.sendFollowUpMessage === 'function')
+  {
+    return Promise.resolve(window.openai.sendFollowUpMessage({ prompt: text })).then(function()
+    {
+      return true;
+    }, function(e)
+    {
+      console.log('[fix-layout] follow-up failed', e && e.message);
+
+      return false;
+    });
+  }
+
+  return Promise.resolve(false);
+}
+
+if (fixLayoutBtn != null)
+{
+  fixLayoutBtn.addEventListener('click', function()
+  {
+    if (fixLayoutSending || layoutIssueCount == 0)
+    {
+      return;
+    }
+
+    var count = layoutIssueCount;
+    var layoutState = currentLayoutState;
+    var label = document.getElementById('fix-layout-label');
+    fixLayoutSending = true;
+    fixLayoutBtn.disabled = true;
+    console.log('[fix-layout] clicked', count);
+
+    // The message must not overtake the update with the check and image
+    modelContextInFlight.then(function()
+    {
+      return sendFixLayoutMessage(FIX_LAYOUT_MESSAGE);
+    }).then(function(ok)
+    {
+      fixLayoutSending = false;
+      console.log('[fix-layout] message ' + (ok ? 'sent' : 'not taken'), count);
+
+      if (ok)
+      {
+        // Asked once for this layout; the other one of the toggle can still be
+        fixLayoutAskedFor[layoutState] = true;
+        hideFixLayoutChip();
+      }
+      else
+      {
+        label.textContent = 'Could not send';
+        setTimeout(function()
+        {
+          fixLayoutBtn.disabled = false;
+          label.textContent = fixLayoutLabel(count);
+        }, 2000);
+      }
+    });
+  });
+}
+
+function sendModelContext(xml, mermaidText, layoutState, routed, described, layoutKey, sourceFormat)
+{
+  var caps = app.getHostCapabilities();
+
+  if (!modelContextCapsLogged)
+  {
+    modelContextCapsLogged = true;
+    console.log('[model-context] host', JSON.stringify(app.getHostVersion != null ? app.getHostVersion() : null),
+      'updateModelContext', JSON.stringify(caps != null ? caps.updateModelContext : null),
+      'message', JSON.stringify(caps != null ? caps.message : null),
+      'followUp', window.openai != null && typeof window.openai.sendFollowUpMessage === 'function');
+  }
+
+  if (hostAcceptsContextImages(caps, window.openai != null))
+  {
+    sendModelContextWithImage(xml, mermaidText, layoutState, routed, described, layoutKey, sourceFormat);
+    return;
+  }
+
+  var xmlText = modelContextText(xml, mermaidText, layoutState, routed,
+    modelContextSent, MODEL_CONTEXT_MAX_CHARS, described, layoutKey, sourceFormat);
+  var report = safeLayoutCheck(streamGraph);
+  var text = modelContextTextWithCheck(report, xmlText);
+  // The user's selection goes with every update, which replaces the last one
+  var selectionText = selectionContextBlockText();
+
+  modelContextBase = (text != null) ? [{ type: 'text', text: text }] : null;
+
+  if (text == null && selectionText == null)
+  {
+    updateFixLayoutChip(report);
+    console.log('[model-context] not sent', xml != null ? xml.length : 0);
+    return;
+  }
+
+  var content = modelContextWithSelection(modelContextBase, selectionText);
+  var length = modelContextPlainText(content).length;
+
+  var selectionCount = chatSelectionIds().length;
+
+  if (caps != null && caps.updateModelContext != null)
+  {
+    modelContextSent = modelContextSent || xmlText != null;
+
+    var selectionSeq = (selectionText != null) ? selectionUpdateStarted(selectionCount) : null;
+
+    // Set before the chip shows, so a click waits for this update
+    modelContextInFlight = app.updateModelContext({ content: content }).then(function()
+    {
+      if (selectionSeq != null)
+      {
+        selectionUpdateDone(selectionSeq, selectionCount, true);
+      }
+
+      console.log('[model-context] updated', length);
+    }, function(e)
+    {
+      if (selectionSeq != null)
+      {
+        selectionUpdateDone(selectionSeq, selectionCount, false);
+      }
+
+      console.log('[model-context] update failed', e && e.message);
+    });
+  }
+  // ChatGPT's own channel, for when it doesn't declare the MCP Apps one.
+  else if (window.openai != null && typeof window.openai.setWidgetState === 'function')
+  {
+    modelContextSent = modelContextSent || xmlText != null;
+
+    if (selectionText != null)
+    {
+      selectionUpdateDone(selectionUpdateStarted(selectionCount), selectionCount, true);
+    }
+
+    window.openai.setWidgetState({ modelContent: modelContextPlainText(content) });
+    console.log('[model-context] widget state', length);
+  }
+  else
+  {
+    console.log('[model-context] no channel', JSON.stringify(caps));
+  }
+
+  updateFixLayoutChip(report);
+}
+
+// For a host that takes text only: the layout check before the XML; alone
+// only when it found something, since the XML as sent isn't repeated.
+// report: { text, count } or null; text: from modelContextText or null.
+function modelContextTextWithCheck(report, text)
+{
+  if (report == null || (text == null && report.count == 0))
+  {
+    return text;
+  }
+
+  return (text != null) ? report.text + '\\n\\n' + text : report.text;
+}
+
+// For a host that takes images: the picture, the layout check and, when it
+// differs from what the model sent, the XML. img: { data, width, height }
+// (data: base64 PNG) or null. described: the model sent a description
+// (create_semantic_diagram), not the XML.
+function modelContextContent(img, report, text, described)
+{
+  var content = [];
+
+  if (img != null)
+  {
+    content.push({ type: 'text', text: 'The draw.io diagram as the user sees it now, as a PNG image (' +
+      img.width + ' x ' + img.height + ' px)' + ((text != null) ? '.' :
+        described ? ', laid out from your description.' : ', from the XML as you sent it.') });
+    content.push({ type: 'image', data: img.data, mimeType: 'image/png' });
+  }
+
+  if (report != null)
+  {
+    content.push({ type: 'text', text: report.text });
+  }
+
+  if (text != null)
+  {
+    content.push({ type: 'text', text: text });
+  }
+
+  return content;
+}
+
+// The image and the check are new on every render (the viewer's own layout
+// and routing, how the labels fit), so they are sent even when the XML is as
+// the model wrote it; the XML itself still only when it differs.
+function sendModelContextWithImage(xml, mermaidText, layoutState, routed, described, layoutKey, sourceFormat)
+{
+  var seq = ++modelImageSeq;
+  lastModelImageArgs = [xml, mermaidText, layoutState, routed, described, layoutKey, sourceFormat];
+  var text = modelContextText(xml, mermaidText, layoutState, routed,
+    modelContextSent, MODEL_CONTEXT_MAX_CHARS, described, layoutKey, sourceFormat);
+
+  renderModelContextImage(streamGraph, function(img)
+  {
+    if (seq != modelImageSeq)
+    {
+      console.log('[model-image] stale, dropped', seq);
+      return;
+    }
+
+    var report = safeLayoutCheck(streamGraph);
+    var content = modelContextContent(img, report, text, described);
+    // The user's selection goes with every update, which replaces the last one
+    var selectionText = selectionContextBlockText();
+
+    modelContextBase = content;
+
+    if (content.length == 0 && selectionText == null)
+    {
+      updateFixLayoutChip(report);
+      console.log('[model-context] not sent', xml != null ? xml.length : 0);
+      return;
+    }
+
+    content = modelContextWithSelection(content, selectionText);
+    modelContextSent = modelContextSent || text != null;
+
+    var selectionCount = chatSelectionIds().length;
+    var selectionSeq = (selectionText != null) ? selectionUpdateStarted(selectionCount) : null;
+
+    // Set before the chip shows, so a click waits for this update
+    modelContextInFlight = app.updateModelContext({ content: content }).then(function()
+    {
+      if (selectionSeq != null)
+      {
+        selectionUpdateDone(selectionSeq, selectionCount, true);
+      }
+
+      console.log('[model-context] updated with image', img != null ? (img.width + 'x' + img.height +
+        ' ' + img.data.length + ' b64 chars ' + img.ms + ' ms') : 'none', 'text', text != null ? text.length : 0,
+        'viewer', window.__DRAWIO_BUILD);
+    }, function(e)
+    {
+      if (selectionSeq != null)
+      {
+        selectionUpdateDone(selectionSeq, selectionCount, false);
+      }
+
+      console.log('[model-context] update with image failed', e && e.message);
+    });
+    updateFixLayoutChip(report);
+  });
+}
+
+// --- The user's selection (see get_selection above) ---
+
+// The ids selected after a click with the cursor tool on hitId: the cell is
+// marked or unmarked, so several are selected by clicking each, and a click
+// on the background (null) clears the selection
+function selectionAfterClick(ids, hitId)
+{
+  if (hitId == null)
+  {
+    return [];
+  }
+
+  var index = ids.indexOf(hitId);
+
+  if (index >= 0)
+  {
+    return ids.slice(0, index).concat(ids.slice(index + 1));
+  }
+
+  return ids.concat([hitId]);
+}
+
+// The ids selected after a rubberband: what was selected, and the cells it
+// touched added after them
+function selectionAfterRubberband(ids, hitIds)
+{
+  return ids.concat(hitIds.filter(function(id)
+  {
+    return ids.indexOf(id) < 0;
+  }));
+}
+
+// Two rectangles ({ x, y, width, height }) overlap or touch
+function rectsOverlap(a, b)
+{
+  return a.x <= b.x + b.width && b.x <= a.x + a.width &&
+    a.y <= b.y + b.height && b.y <= a.y + a.height;
+}
+
+// The rectangle a lies wholly inside b, its edges included
+function rectInside(a, b)
+{
+  return b.x <= a.x && b.y <= a.y && a.x + a.width <= b.x + b.width &&
+    a.y + a.height <= b.y + b.height;
+}
+
+// A cell the rubberband takes only whole: a lane or swimlane (also an empty
+// one), a container, or any cell with cells inside (a group, a table), from
+// its computed style and its number of children
+function isContainerCell(style, childCount)
+{
+  return childCount > 0 || (style != null && (style.shape == 'swimlane' || style.container == '1'));
+}
+
+// The line from p to q crosses or touches the rectangle (Liang-Barsky)
+function segmentHitsRect(p, q, r)
+{
+  var t0 = 0;
+  var t1 = 1;
+  var dx = q.x - p.x;
+  var dy = q.y - p.y;
+  var checks = [[-dx, p.x - r.x], [dx, r.x + r.width - p.x], [-dy, p.y - r.y], [dy, r.y + r.height - p.y]];
+
+  for (var i = 0; i < checks.length; i++)
+  {
+    var d = checks[i][0];
+    var n = checks[i][1];
+
+    if (d == 0)
+    {
+      if (n < 0)
+      {
+        return false;
+      }
+    }
+    else
+    {
+      var t = n / d;
+
+      if (d < 0)
+      {
+        t0 = Math.max(t0, t);
+      }
+      else
+      {
+        t1 = Math.min(t1, t);
+      }
+
+      if (t0 > t1)
+      {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// The line a curved connector (curved=1) draws through its points, as
+// mxPolyline.paintCurvedLine paints it: quadratic curves bent by the inner
+// points, from the middle between two of them to the next middle, each as
+// short straight pieces
+function curvedLinePoints(points)
+{
+  var n = points.length;
+
+  if (n < 3)
+  {
+    return points.slice();
+  }
+
+  var result = [points[0]];
+  var start = points[0];
+
+  function curve(from, bend, to)
+  {
+    for (var k = 1; k <= 12; k++)
+    {
+      var t = k / 12;
+      var u = 1 - t;
+
+      result.push({ x: u * u * from.x + 2 * u * t * bend.x + t * t * to.x,
+        y: u * u * from.y + 2 * u * t * bend.y + t * t * to.y });
+    }
+  }
+
+  for (var i = 1; i < n - 2; i++)
+  {
+    var middle = { x: (points[i].x + points[i + 1].x) / 2, y: (points[i].y + points[i + 1].y) / 2 };
+
+    curve(start, points[i], middle);
+    start = middle;
+  }
+
+  curve(start, points[n - 2], points[n - 1]);
+
+  return result;
+}
+
+// The corners of a shape turned by degrees about its middle, clockwise as
+// draw.io turns it (rotation in its style), in order around it
+function turnedCorners(x, y, width, height, degrees)
+{
+  var angle = degrees * Math.PI / 180;
+  var cos = Math.cos(angle);
+  var sin = Math.sin(angle);
+  var cx = x + width / 2;
+  var cy = y + height / 2;
+
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(function(k)
+  {
+    var dx = k[0] * width / 2;
+    var dy = k[1] * height / 2;
+
+    return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos };
+  });
+}
+
+// The shape with these corners touches the rectangle r: one of its sides
+// crosses r, or r lies inside it
+function cornersTouchRect(corners, r)
+{
+  for (var i = 0; i < corners.length; i++)
+  {
+    if (segmentHitsRect(corners[i], corners[(i + 1) % corners.length], r))
+    {
+      return true;
+    }
+  }
+
+  // r's corner inside the shape, counted by crossings
+  var inside = false;
+
+  for (var j = 0, k = corners.length - 1; j < corners.length; k = j++)
+  {
+    var a = corners[j];
+    var b = corners[k];
+
+    if ((a.y > r.y) != (b.y > r.y) && r.x < (b.x - a.x) * (r.y - a.y) / (b.y - a.y) + a.x)
+    {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
+
+// The box around the corners
+function cornersBounds(corners)
+{
+  var xs = corners.map(function(p) { return p.x; });
+  var ys = corners.map(function(p) { return p.y; });
+  var x = Math.min.apply(null, xs);
+  var y = Math.min.apply(null, ys);
+
+  return { x: x, y: y, width: Math.max.apply(null, xs) - x, height: Math.max.apply(null, ys) - y };
+}
+
+// The ids of the cells a rubberband takes, in the order given. A cell is
+// { id, x, y, width, height } for a shape and { id, points } for a line, the
+// points as drawn (curvedLinePoints for a curved one); a turned shape has
+// its corners as drawn in corners (turnedCorners).
+// Shapes and lines are taken when the band touches them, also only partly,
+// and the box of their label ({ x, y, width, height } in label) counts as the
+// cell. container: true marks a lane, a group or another cell with cells
+// inside (isContainerCell): it is taken only when the band holds it whole, so
+// a band drawn inside it or across it takes the cells in it, not the
+// container.
+function cellsInRubberband(cells, band)
+{
+  var ids = [];
+
+  for (var i = 0; i < cells.length; i++)
+  {
+    var cell = cells[i];
+    var hit = false;
+
+    if (cell.container)
+    {
+      hit = rectInside((cell.corners != null) ? cornersBounds(cell.corners) : cell, band);
+    }
+    else if (cell.label != null && rectsOverlap(cell.label, band))
+    {
+      hit = true;
+    }
+    else if (cell.points != null)
+    {
+      for (var j = 1; j < cell.points.length && !hit; j++)
+      {
+        hit = segmentHitsRect(cell.points[j - 1], cell.points[j], band);
+      }
+    }
+    else if (cell.corners != null)
+    {
+      hit = cornersTouchRect(cell.corners, band);
+    }
+    else
+    {
+      hit = rectsOverlap(cell, band);
+    }
+
+    if (hit)
+    {
+      ids.push(cell.id);
+    }
+  }
+
+  return ids;
+}
+
+// The label as the user reads it, in full: HTML labels as their text
+function selectionLabel(graph, cell)
+{
+  var label = null;
+
+  try
+  {
+    label = graph.getLabel(cell);
+  }
+  catch (e)
+  {
+    label = null;
+  }
+
+  var text = (label == null) ? '' : String(label);
+
+  if (graph.isHtmlLabel(cell) && text.indexOf('<') >= 0)
+  {
+    var breaks = ['<br>', '<br/>', '<br />', '<BR>'];
+
+    for (var i = 0; i < breaks.length; i++)
+    {
+      text = text.split(breaks[i]).join(String.fromCharCode(10));
+    }
+
+    try
+    {
+      // DOMParser runs no scripts and loads no images
+      text = new DOMParser().parseFromString(text, 'text/html').body.textContent || '';
+    }
+    catch (e)
+    {
+      // keeps the markup
+    }
+  }
+
+  return text.trim();
+}
+
+// The cell's own XML as draw.io writes it, without its children
+function selectionCellXml(cell)
+{
+  try
+  {
+    var enc = new mxCodec(mxUtils.createXmlDocument());
+
+    return mxUtils.getXml(enc.encode(cell));
+  }
+  catch (e)
+  {
+    return null;
+  }
+}
+
+// The page shown: the first diagram of the file, the only one the viewer shows
+function selectionPage(xml)
+{
+  if (xml !== selectionPageXml)
+  {
+    selectionPageXml = xml;
+    selectionPageValue = { index: 0 };
+
+    try
+    {
+      var doc = new DOMParser().parseFromString(xml, 'text/xml');
+      var diagram = doc.getElementsByTagName('diagram')[0];
+
+      if (diagram != null)
+      {
+        var page = {};
+
+        if (diagram.getAttribute('id'))
+        {
+          page.id = diagram.getAttribute('id');
+        }
+
+        if (diagram.getAttribute('name'))
+        {
+          page.name = diagram.getAttribute('name');
+        }
+
+        page.index = 0;
+        selectionPageValue = page;
+      }
+    }
+    catch (e)
+    {
+      // no page name
+    }
+  }
+
+  return Object.assign({}, selectionPageValue);
+}
+
+// The selection the chat and get_selection get: while a rubberband is
+// dragged, the one from before it, since the band's cells are only drawn
+function chatSelectionIds()
+{
+  return (selectionBandBase != null) ? selectionBandBase : selectedCellIds;
+}
+
+// The selection as get_selection returns it and the model context carries it
+function currentSelectionResult()
+{
+  if (streamGraph == null || currentXml == null)
+  {
+    return { status: 'unavailable', reason: 'no diagram is shown yet', selection: [] };
+  }
+
+  var graph = streamGraph;
+  var model = graph.getModel();
+  var ids = chatSelectionIds();
+  var cells = [];
+
+  for (var i = 0; i < ids.length; i++)
+  {
+    var cell = model.getCell(ids[i]);
+
+    if (cell != null)
+    {
+      cells.push(cell);
+    }
+  }
+
+  var described = describeSelection(model, cells, {
+    label: function(c)
+    {
+      return selectionLabel(graph, c);
+    },
+    xml: selectionCellXml
+  });
+  var result = { status: 'ok', page: selectionPage(currentXml), selection: described.selection };
+
+  if (described.omittedCells != null)
+  {
+    result.omittedCells = described.omittedCells;
+  }
+
+  return fitSelection(result, SELECTION_MAX_CHARS);
+}
+
+// What the model reads with the next message: what the selection means,
+// then the selection as get_selection returns it. count: the cells the user
+// selected, which a selection too long for the model has fewer of
+// (fitSelection)
+function selectionContextText(result, count)
+{
+  var text;
+
+  if (count == 0)
+  {
+    text = 'The user has nothing selected in the draw.io diagram shown in the chat any more: ' +
+      'the cells they had selected before are no longer selected.';
+  }
+  else
+  {
+    text = 'The user has selected ' + ((count == 1) ? 'one cell' : count + ' cells') +
+      ' in the draw.io diagram shown in the chat. When they say "this", "these" or "the selected" shapes, they mean ' +
+      ((count == 1) ? 'it' : 'these cells') + '. Below is the selection as the tool get_selection of the diagram returns it ' +
+      '(selected: false for a cell that is only there because its container is selected); call that tool for the current selection. ' +
+      'To change these cells, keep their ids.';
+
+    if (result.omittedCells > 0)
+    {
+      text += ' The selection is too long to pass on whole: it leaves out ' + result.omittedCells +
+        ((result.omittedCells == 1) ? ' cell' : ' cells') + ' (omittedCells), selected ones or cells inside selected containers.';
+    }
+  }
+
+  return text + '\\n\\n' + JSON.stringify(result);
+}
+
+// The diagram's own context with the selection added: the host keeps only
+// the last update, so the selection can't go out on its own
+function modelContextWithSelection(base, selectionText)
+{
+  var content = (base != null) ? base.slice() : [];
+
+  if (selectionText != null)
+  {
+    content.push({ type: 'text', text: selectionText });
+  }
+
+  return content;
+}
+
+// The selection's block for the next update, or null without a selection
+// and without one sent before
+function selectionContextBlockText()
+{
+  var ids = chatSelectionIds();
+
+  if (ids.length == 0 && !selectionContextSent)
+  {
+    return null;
+  }
+
+  var result = currentSelectionResult();
+
+  return selectionContextText(result, (result.status === 'ok') ? ids.length : 0);
+}
+
+// An update with the selection goes out: the chat may have a selection from
+// now on, and has none only once the host took a clear (selectionUpdateDone)
+function selectionUpdateStarted(count)
+{
+  selectionUpdateSeq++;
+
+  if (count > 0)
+  {
+    selectionContextSent = true;
+  }
+
+  return selectionUpdateSeq;
+}
+
+// The host took the update, or refused it: a refused one goes again, with
+// the selection as it is then, unless a newer one went out meanwhile. The
+// retry of the newest refused update replaces one still pending, which
+// waits for an older update and would send nothing
+function selectionUpdateDone(seq, count, ok)
+{
+  if (seq !== selectionUpdateSeq)
+  {
+    return;
+  }
+
+  if (ok)
+  {
+    selectionRetries = 0;
+
+    if (count == 0)
+    {
+      selectionContextSent = false;
+    }
+  }
+  else if (selectionContextSent && selectionRetries < SELECTION_RETRY_MAX)
+  {
+    if (selectionRetryTimer != null)
+    {
+      clearTimeout(selectionRetryTimer);
+    }
+
+    selectionRetries++;
+    selectionRetryTimer = setTimeout(function()
+    {
+      selectionRetryTimer = null;
+
+      if (seq === selectionUpdateSeq)
+      {
+        scheduleSelectionContext();
+      }
+    }, SELECTION_RETRY_MS);
+  }
+}
+
+// The texts of an update as one, for ChatGPT's widget state
+function modelContextPlainText(content)
+{
+  var texts = [];
+
+  for (var i = 0; i < content.length; i++)
+  {
+    if (content[i].type === 'text')
+    {
+      texts.push(content[i].text);
+    }
+  }
+
+  return texts.join('\\n\\n');
+}
+
+function selectionToolResult(result)
+{
+  return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+}
+
+// Sends the diagram's last update again with the selection as it is now
+function sendSelectionContext()
+{
+  var selectionText = selectionContextBlockText();
+
+  if (selectionText == null)
+  {
+    return;
+  }
+
+  var caps = app.getHostCapabilities();
+  var content = modelContextWithSelection(modelContextBase, selectionText);
+  var count = chatSelectionIds().length;
+
+  if (caps != null && caps.updateModelContext != null)
+  {
+    var seq = selectionUpdateStarted(count);
+
+    modelContextInFlight = app.updateModelContext({ content: content }).then(function()
+    {
+      selectionUpdateDone(seq, count, true);
+      console.log('[selection] context updated', count, selectionText.length);
+      noteViewerChat(count + ' marked, sent');
+    }, function(e)
+    {
+      selectionUpdateDone(seq, count, false);
+      console.log('[selection] context update failed', e && e.message);
+      noteViewerChat(count + ' marked, the host refused it: ' + (e && e.message));
+    });
+  }
+  else if (window.openai != null && typeof window.openai.setWidgetState === 'function')
+  {
+    selectionUpdateDone(selectionUpdateStarted(count), count, true);
+    window.openai.setWidgetState({ modelContent: modelContextPlainText(content) });
+    console.log('[selection] widget state', count, selectionText.length);
+    noteViewerChat(count + ' marked, in the widget state');
+  }
+  else
+  {
+    console.log('[selection] no channel', count);
+    noteViewerChat(count + ' marked, but the host has no way to tell the chat');
+  }
+}
+
+function scheduleSelectionContext()
+{
+  if (selectionContextTimer != null)
+  {
+    clearTimeout(selectionContextTimer);
+  }
+
+  selectionContextTimer = setTimeout(function()
+  {
+    selectionContextTimer = null;
+
+    // An update of the diagram is on its way, with the selection
+    if (modelContextTimer == null)
+    {
+      sendSelectionContext();
+    }
+  }, SELECTION_CONTEXT_DELAY_MS);
+}
+
+function sameIds(a, b)
+{
+  return a.length == b.length && a.every(function(id, i) { return id === b[i]; });
+}
+
+// preview: only drawn, while a rubberband is dragged; the model is told
+// when it ends
+function setSelection(ids, preview)
+{
+  if (sameIds(ids, selectedCellIds))
+  {
+    return;
+  }
+
+  selectedCellIds = ids;
+  refreshSelectionHighlights();
+
+  if (!preview)
+  {
+    selectionRetries = 0;
+    console.log('[selection]', selectedCellIds.length, JSON.stringify(selectedCellIds.slice(0, 10)));
+    scheduleSelectionContext();
+  }
+}
+
+// Draws the selection again on the graph shown, dropping the cells it no
+// longer has (after a change of the diagram)
+function refreshSelectionHighlights()
+{
+  for (var i = 0; i < selectionHighlights.length; i++)
+  {
+    try
+    {
+      selectionHighlights[i].destroy();
+    }
+    catch (e)
+    {
+      // the graph is gone
+    }
+  }
+
+  selectionHighlights = [];
+
+  if (streamGraph == null)
+  {
+    selectedCellIds = [];
+  }
+  else
+  {
+    var graph = streamGraph;
+    var model = graph.getModel();
+
+    selectedCellIds = selectedCellIds.filter(function(id)
+    {
+      return model.getCell(id) != null;
+    });
+
+    if (typeof mxCellHighlight !== 'undefined')
+    {
+      selectedCellIds.forEach(function(id)
+      {
+        var state = graph.view.getState(model.getCell(id));
+
+        if (state != null)
+        {
+          var highlight = new mxCellHighlight(graph, SELECTION_COLOR, 3, false);
+
+          highlight.highlight(state);
+
+          // Clicks go to the shape under it
+          if (highlight.shape != null && highlight.shape.node != null)
+          {
+            highlight.shape.node.style.pointerEvents = 'none';
+          }
+
+          selectionHighlights.push(highlight);
+        }
+      });
+    }
+  }
+
+  updateSelectionBadge();
+  updateExportButtons();
+}
+
+// The badge says how many cells are marked and what they are for: the chat
+// can see them (in its context, or with get_selection). It takes the longest text that needs at
+// most half the diagram's width (SELECTION_BADGE_ENDINGS), measured, and
+// says the rest in its tooltip.
+var SELECTION_BADGE_ENDINGS = [
+  function() { return ' · Ask about your selection'; },
+  function(count) { return (count == 1) ? ' · Ask about it' : ' · Ask about them'; },
+  function() { return ''; }];
+
+function selectionBadgeTitle(count)
+{
+  var them = (count == 1) ? 'it' : 'them';
+
+  return 'The chat can see the ' + ((count == 1) ? 'marked shape' : count + ' marked shapes') +
+    ': ask about ' + them + ', or ask to change ' + them + '.';
+}
+
+function updateSelectionBadge()
+{
+  var count = selectedCellIds.length;
+
+  if (count == 0)
+  {
+    if (selectionBadge != null)
+    {
+      selectionBadge.style.display = 'none';
+    }
+
+    return;
+  }
+
+  if (selectionBadge == null)
+  {
+    // A span: the container's divs are stretched to its size
+    selectionBadge = document.createElement('span');
+    selectionBadge.className = 'selection-badge';
+    selectionBadge.setAttribute('role', 'status');
+
+    // Its presses stop here: a click to read it neither marks nor clears
+    ['pointerdown', 'pointerup', 'pointermove', 'touchstart', 'mousedown', 'dblclick'].forEach(function(name)
+    {
+      selectionBadge.addEventListener(name, function(e)
+      {
+        e.stopPropagation();
+      });
+    });
+  }
+
+  if (selectionBadge.parentNode !== containerEl)
+  {
+    containerEl.appendChild(selectionBadge);
+  }
+
+  selectionBadge.style.display = '';
+  selectionBadge.title = selectionBadgeTitle(count);
+
+  var room = (containerEl.clientWidth - 16) / 2;
+
+  for (var i = 0; i < SELECTION_BADGE_ENDINGS.length; i++)
+  {
+    selectionBadge.textContent = count + ' selected' + SELECTION_BADGE_ENDINGS[i](count);
+
+    if (selectionBadge.offsetWidth <= room)
+    {
+      break;
+    }
+  }
+}
+
+// A narrower or wider frame may take another text
+window.addEventListener('resize', function()
+{
+  if (selectedCellIds.length > 0)
+  {
+    updateSelectionBadge();
+  }
+});
+
+// A cell the user can select: not the root, not a layer
+function isSelectableCell(graph, cell)
+{
+  var model = graph.getModel();
+  var parent = (cell != null) ? model.getParent(cell) : null;
+
+  return parent != null && model.getParent(parent) != null;
+}
+
+// The cell under the pointer: the shape or label the click landed on, else
+// the cell draw.io finds at that point (a line hit beside its stroke)
+function selectableCellAt(graph, target, clientX, clientY)
+{
+  var owners = new Map();
+
+  graph.view.states.visit(function(id, state)
+  {
+    if (state.shape != null && state.shape.node != null)
+    {
+      owners.set(state.shape.node, state.cell);
+    }
+
+    if (state.text != null && state.text.node != null)
+    {
+      owners.set(state.text.node, state.cell);
+    }
+  });
+
+  for (var node = target; node != null && node !== containerEl; node = node.parentNode)
+  {
+    var owner = owners.get(node);
+
+    if (owner != null)
+    {
+      return isSelectableCell(graph, owner) ? owner : null;
+    }
+  }
+
+  var svg = graph.container.querySelector('svg');
+
+  if (svg == null)
+  {
+    return null;
+  }
+
+  var rect = svg.getBoundingClientRect();
+  var vis = readVisibleTransform(svg);
+  var s = (vis != null) ? vis.scale : 1;
+  var tolerance = graph.tolerance;
+  var cell = null;
+
+  try
+  {
+    graph.tolerance = Math.max(tolerance, 6 / s);
+    cell = graph.getCellAt((clientX - rect.left) / s, (clientY - rect.top) / s);
+  }
+  catch (e)
+  {
+    cell = null;
+  }
+  finally
+  {
+    graph.tolerance = tolerance;
+  }
+
+  return isSelectableCell(graph, cell) ? cell : null;
+}
+
+// The viewer is reset (endStreaming): the selection goes, and a chat that
+// may have marks from it is told they are gone, while the graph is still
+// there to say on which page
+function clearSelectionState()
+{
+  if (selectionContextTimer != null)
+  {
+    clearTimeout(selectionContextTimer);
+    selectionContextTimer = null;
+  }
+
+  if (selectionRetryTimer != null)
+  {
+    clearTimeout(selectionRetryTimer);
+    selectionRetryTimer = null;
+  }
+
+  selectedCellIds = [];
+  selectionBandBase = null;
+  selectionRetries = 0;
+  refreshSelectionHighlights();
+  modelContextBase = null;
+
+  if (selectionContextSent)
+  {
+    sendSelectionContext();
+  }
+}
+
+// The cells a rubberband over the given part of the page (client
+// coordinates) touches, in the order of the model
+function cellsUnderRubberband(graph, left, top, right, bottom)
+{
+  var svg = graph.container.querySelector('svg');
+
+  if (svg == null)
+  {
+    return [];
+  }
+
+  var rect = svg.getBoundingClientRect();
+  var vis = readVisibleTransform(svg);
+  var s = (vis != null) ? vis.scale : 1;
+  var band = { x: (left - rect.left) / s, y: (top - rect.top) / s, width: (right - left) / s, height: (bottom - top) / s };
+  var model = graph.getModel();
+  var cells = [];
+
+  (function visit(cell)
+  {
+    var state = graph.view.getState(cell);
+    var count = model.getChildCount(cell);
+
+    if (state != null && isSelectableCell(graph, cell))
+    {
+      var label = (state.text != null && state.text.boundingBox != null) ? state.text.boundingBox : null;
+
+      if (model.isEdge(cell))
+      {
+        var points = (state.absolutePoints || []).filter(function(p)
+        {
+          return p != null;
+        });
+
+        // As mxPolyline paints it
+        if (state.style != null && state.style.curved == 1)
+        {
+          points = curvedLinePoints(points);
+        }
+
+        cells.push({ id: String(cell.id), label: label, points: points });
+      }
+      else
+      {
+        var entry = { id: String(cell.id), label: label, x: state.x, y: state.y, width: state.width,
+          height: state.height, container: isContainerCell(state.style, count) };
+        var rotation = (state.style != null) ? Number(state.style.rotation) || 0 : 0;
+
+        if (rotation % 360 != 0)
+        {
+          entry.corners = turnedCorners(state.x, state.y, state.width, state.height, rotation);
+        }
+
+        cells.push(entry);
+      }
+    }
+
+    for (var i = 0; i < count; i++)
+    {
+      visit(model.getChildAt(cell, i));
+    }
+  })(model.getRoot());
+
+  return cellsInRubberband(cells, band);
+}
+
+// The tools of the finished diagram, the first group of the toolbar: the hand
+// (pan, the default; nothing is selected) and the cursor, which selects. The
+// group shows once the diagram takes presses, and the hand is pressed until
+// the user picks the cursor.
+var toolGroupEl = document.getElementById('tool-group');
+
+document.getElementById('hand-tool-btn').addEventListener('click', function()
+{
+  setViewerTool('hand');
+  noteViewerOutcome('hand tool on');
+});
+
+document.getElementById('select-tool-btn').addEventListener('click', function()
+{
+  setViewerTool('select');
+  noteViewerOutcome('cursor tool on');
+});
+
+function showViewerTools()
+{
+  toolGroupEl.style.display = '';
+  setViewerTool(viewerTool);
+}
+
+function hideViewerTools()
+{
+  toolGroupEl.style.display = 'none';
+}
+
+function setViewerTool(tool)
+{
+  viewerTool = tool;
+  containerEl.classList.toggle('select-tool', tool === 'select');
+  document.getElementById('hand-tool-btn').setAttribute('aria-pressed', String(tool === 'hand'));
+  document.getElementById('select-tool-btn').setAttribute('aria-pressed', String(tool === 'select'));
+}
+
+// The cursor tool on the finished diagram (customViewerInteractive): a press
+// with the mouse, a finger or a pen that moves less than its tap slop is a
+// click, which marks or unmarks the cell under it or, on the background,
+// clears the selection; a longer drag with the mouse or a pen draws a
+// rubberband that adds every cell it touches. A finger only taps: its drag
+// scrolls the chat or pans, as with the hand tool, which leaves touch and pen
+// alone. A finger or a pen moves a little while it taps, more than a mouse
+// does while it clicks, so their slop is wider.
+var TAP_SLOP_PX = { mouse: 4, pen: 10, touch: 10 };
+
+(function()
+{
+  var down = null;
+  var band = null;
+
+  // From the press to the pointer, inside the diagram's frame: the pointer
+  // can leave it (the press captures it), and the cells beyond its edge are
+  // hidden, for instance under the toolbar
+  function bandBounds(press, e)
+  {
+    var rect = containerEl.getBoundingClientRect();
+    var left = rect.left + containerEl.clientLeft;
+    var top = rect.top + containerEl.clientTop;
+    var x = Math.max(left, Math.min(left + containerEl.clientWidth, e.clientX));
+    var y = Math.max(top, Math.min(top + containerEl.clientHeight, e.clientY));
+
+    return { left: Math.min(press.x, x), top: Math.min(press.y, y),
+      right: Math.max(press.x, x), bottom: Math.max(press.y, y) };
+  }
+
+  function drawBand(b)
+  {
+    if (band == null)
+    {
+      band = document.createElement('span');
+      band.className = 'rubberband';
+    }
+
+    if (band.parentNode !== containerEl)
+    {
+      containerEl.appendChild(band);
+    }
+
+    var rect = containerEl.getBoundingClientRect();
+
+    band.style.left = (b.left - rect.left - containerEl.clientLeft) + 'px';
+    band.style.top = (b.top - rect.top - containerEl.clientTop) + 'px';
+    band.style.width = (b.right - b.left) + 'px';
+    band.style.height = (b.bottom - b.top) + 'px';
+    band.hidden = false;
+  }
+
+  function hideBand()
+  {
+    if (band != null)
+    {
+      band.hidden = true;
+    }
+  }
+
+  // The base selection and what the band touches now
+  function bandSelection(press, e)
+  {
+    var b = bandBounds(press, e);
+
+    drawBand(b);
+
+    return selectionAfterRubberband(press.base, cellsUnderRubberband(streamGraph, b.left, b.top, b.right, b.bottom));
+  }
+
+  // The press ends: the band goes, and the chat gets the selection again
+  function endPress()
+  {
+    down = null;
+    selectionBandBase = null;
+    hideBand();
+  }
+
+  // Whether the event belongs to the press under way
+  function isPress(e)
+  {
+    return down != null && e.pointerId === down.pointerId;
+  }
+
+  containerEl.addEventListener('pointerdown', function(e)
+  {
+    // Another pointer while one is pressed, such as a finger during a drag
+    // with the mouse or a pen, leaves that press alone
+    if (down != null && e.pointerId !== down.pointerId)
+    {
+      noteViewerOutcome('ignored: another pointer is pressed');
+      return;
+    }
+
+    endPress();
+
+    if (!customViewerInteractive || streamGraph == null)
+    {
+      noteViewerOutcome('ignored: the diagram is not ready');
+      return;
+    }
+
+    if (viewerTool !== 'select')
+    {
+      noteViewerOutcome('hand tool: it pans, the cursor tool marks');
+      return;
+    }
+
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0))
+    {
+      noteViewerOutcome('ignored: ' + ((!e.isPrimary) ? 'not the first finger' : 'mouse button ' + e.button));
+      return;
+    }
+
+    down = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, target: e.target, type: e.pointerType,
+      slop: TAP_SLOP_PX[e.pointerType] || TAP_SLOP_PX.touch, base: selectedCellIds.slice(), moved: false };
+
+    if (e.pointerType !== 'touch')
+    {
+      try { containerEl.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+  });
+
+  containerEl.addEventListener('pointermove', function(e)
+  {
+    if (!isPress(e) || streamGraph == null)
+    {
+      return;
+    }
+
+    if (!down.moved && Math.abs(e.clientX - down.x) < down.slop && Math.abs(e.clientY - down.y) < down.slop)
+    {
+      return;
+    }
+
+    down.moved = true;
+
+    if (down.type !== 'touch')
+    {
+      selectionBandBase = down.base;
+      setSelection(bandSelection(down, e), true);
+    }
+  });
+
+  containerEl.addEventListener('pointerup', function(e)
+  {
+    if (!isPress(e))
+    {
+      return;
+    }
+
+    var press = down;
+
+    try { containerEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    endPress();
+
+    if (streamGraph == null || !customViewerInteractive)
+    {
+      noteViewerOutcome('ignored: the diagram was reset during the press');
+      return;
+    }
+
+    if (press.moved)
+    {
+      if (press.type !== 'touch')
+      {
+        var ids = bandSelection(press, e);
+
+        hideBand();
+        setSelection(ids, true);
+        noteViewerOutcome('rubberband: ' + ids.length + ' marked');
+
+        if (!sameIds(ids, press.base))
+        {
+          console.log('[selection] rubberband', ids.length, JSON.stringify(ids.slice(0, 10)));
+          scheduleSelectionContext();
+        }
+      }
+      else
+      {
+        noteViewerOutcome('finger drag: it scrolls, a tap marks');
+      }
+
+      return;
+    }
+
+    var cell = selectableCellAt(streamGraph, press.target, press.x, press.y);
+    var hitId = (cell != null) ? String(cell.id) : null;
+    var before = selectedCellIds.length;
+
+    setSelection(selectionAfterClick(selectedCellIds, hitId));
+    noteViewerOutcome((hitId == null) ? ((before > 0) ? 'background: cleared' : 'background: nothing there') :
+      ((selectedCellIds.indexOf(hitId) >= 0) ? 'marked ' : 'unmarked ') + hitId);
+  });
+
+  containerEl.addEventListener('pointercancel', function(e)
+  {
+    if (!isPress(e))
+    {
+      return;
+    }
+
+    var press = down;
+
+    noteViewerOutcome((press.type === 'touch') ? 'finger drag: it scrolls, a tap marks' :
+      'cancelled: the browser or the host took the press');
+    endPress();
+
+    // The band's cells were only drawn
+    if (press.moved && press.type !== 'touch')
+    {
+      setSelection(press.base, true);
+    }
+  });
+
+  document.addEventListener('keydown', function(e)
+  {
+    if (e.key === 'Escape' && openMenuBtn == null && (selectedCellIds.length > 0 || down != null))
+    {
+      // A band under way ends too, so the selection from before it isn't
+      // what the chat gets
+      endPress();
+      setSelection([]);
+    }
+  });
+
+  // A pen draws bands, also inline, where a finger's swipe scrolls the chat
+  // (touch-action: pan-y): while a pen is over the diagram with the cursor
+  // tool its touch-action is none (.pen-near), and the touchmoves of a pen
+  // that the browser decided on before that (an Apple Pencil without hover,
+  // a pen pressed) are kept from scrolling, so the browser doesn't cancel
+  // the press
+  function penNear(near)
+  {
+    containerEl.classList.toggle('pen-near', near);
+  }
+
+  ['pointerover', 'pointermove', 'pointerdown'].forEach(function(name)
+  {
+    containerEl.addEventListener(name, function(e)
+    {
+      if (e.pointerType === 'pen')
+      {
+        penNear(viewerTool === 'select');
+      }
+    });
+  });
+
+  containerEl.addEventListener('pointerleave', function(e)
+  {
+    if (e.pointerType === 'pen')
+    {
+      penNear(false);
+    }
+  });
+
+  containerEl.addEventListener('touchmove', function(e)
+  {
+    if (viewerTool !== 'select' || !e.cancelable)
+    {
+      return;
+    }
+
+    var stylus = false;
+
+    for (var i = 0; i < e.touches.length; i++)
+    {
+      stylus = stylus || e.touches[i].touchType === 'stylus';
+    }
+
+    if (stylus || (down != null && down.type === 'pen'))
+    {
+      e.preventDefault();
+    }
+  }, { passive: false });
+})();
 
 /**
  * Serialize the current graph model to draw.io XML. Used after a post-
  * layout pass so currentXml and drawioEditUrl reflect what the user
- * sees in the viewer — not the pre-pass XML from the server.
+ * sees in the viewer — not the pre-pass XML from the server. mxCodec
+ * writes no attributes on mxGraphModel, so the diagram's own (the page
+ * background, adaptiveColors, grid, ...) are copied from the XML it
+ * replaces; without them a dark theme lost its page on "Open in draw.io".
  */
 function serializeGraphXml(graph)
 {
@@ -1473,11 +5462,117 @@ function serializeGraphXml(graph)
   {
     var codec = new mxCodec();
     var node = codec.encode(graph.getModel());
+    copyModelAttributes(currentXml, node);
+
     return mxUtils.getXml(node);
   }
   catch (e)
   {
     return null;
+  }
+}
+
+/**
+ * Copies the attributes of the mxGraphModel in the given XML to the given
+ * mxGraphModel node, where the node doesn't have them.
+ */
+function copyModelAttributes(xml, node)
+{
+  if (xml == null || node == null)
+  {
+    return;
+  }
+
+  try
+  {
+    var models = mxUtils.parseXml(xml).getElementsByTagName('mxGraphModel');
+
+    if (models.length > 0)
+    {
+      var attrs = models[0].attributes;
+
+      for (var i = 0; i < attrs.length; i++)
+      {
+        if (!node.hasAttribute(attrs[i].name))
+        {
+          node.setAttribute(attrs[i].name, attrs[i].value);
+        }
+      }
+    }
+  }
+  catch (e)
+  {
+    // keep the node as encoded
+  }
+}
+
+/**
+ * Stopgap until the next draw.io release ships the drawio-elk fix: ELK's
+ * layered pass stacks the unconnected top-level cells above the flow and,
+ * in the CDN bundle up to 32.6.10, narrows every one of them to the flow's
+ * width, so a lone Sensor → Hub pair turned all other boxes 80 wide and
+ * their labels stopped fitting. With resizeParent:false nothing else
+ * resizes a cell without children, so applyPostLayout saves those sizes
+ * before ELK applies and puts back any width it changed, keeping the box
+ * centred where ELK put it. Text cells whose label doesn't wrap (a Mermaid
+ * title) may still be narrowed, as in the fixed bridge, since their label
+ * draws the same at any width. A no-op once the bundle has the fix.
+ */
+function isUnwrappedTextCell(graph, cell)
+{
+  var tokens = (graph.getModel().getStyle(cell) || '').split(';');
+  var text = false;
+
+  for (var i = 0; i < tokens.length; i++)
+  {
+    var token = tokens[i].trim();
+
+    if (token == 'text' || token == 'shape=text')
+    {
+      text = true;
+      break;
+    }
+  }
+
+  return text && graph.getCellStyle(cell)['whiteSpace'] != 'wrap';
+}
+
+function saveLeafWidths(graph, parent)
+{
+  var model = graph.getModel();
+  var widths = [];
+  var count = model.getChildCount(parent);
+
+  for (var i = 0; i < count; i++)
+  {
+    var cell = model.getChildAt(parent, i);
+    var geo = model.getGeometry(cell);
+
+    if (model.isVertex(cell) && model.getChildCount(cell) == 0 &&
+      geo != null && geo.width > 0 && !isUnwrappedTextCell(graph, cell))
+    {
+      widths.push({ cell: cell, width: geo.width });
+    }
+  }
+
+  return widths;
+}
+
+function restoreLeafWidths(graph, widths)
+{
+  var model = graph.getModel();
+
+  for (var i = 0; i < widths.length; i++)
+  {
+    var geo = model.getGeometry(widths[i].cell);
+
+    if (geo != null && Math.abs(geo.width - widths[i].width) > 0.5)
+    {
+      geo = geo.clone();
+      geo.x -= (widths[i].width - geo.width) / 2;
+      geo.width = widths[i].width;
+      model.setGeometry(widths[i].cell, geo);
+    }
   }
 }
 
@@ -1580,7 +5675,9 @@ function applyPostLayout(graph, algorithm, onDone, onMorphStart, awaitBeforeMorp
 
     try
     {
+      var leafWidths = saveLeafWidths(graph, parent);
       apply();
+      restoreLeafWidths(graph, leafWidths);
       committed = true;
     }
     catch (e)
@@ -1714,9 +5811,27 @@ function getAbsoluteModelBounds(graph, cell)
  */
 function libavoidFixedConstraint(style, source)
 {
+  // exitPerimeter/entryPerimeter=0 lets a flip move the point on a
+  // transformed terminal (see libavoidShapeFrame); older cores ignore it.
   return AvoidRouting.constraintForPoint(
     parseFloat(mxUtils.getValue(style, source ? 'exitX' : 'entryX', null)),
-    parseFloat(mxUtils.getValue(style, source ? 'exitY' : 'entryY', null)));
+    parseFloat(mxUtils.getValue(style, source ? 'exitY' : 'entryY', null)),
+    mxUtils.getValue(style, source ? 'exitPerimeter' : 'entryPerimeter', 1) != 0);
+}
+
+// The transform a vertex's style applies to its connection points
+// (rotation, direction, flips — AvoidRouting.shapeFrame), so the core routes
+// around the box the shape is drawn in and pins each end where the shape
+// draws its connection point. A core from before rotation support (an older
+// CDN release) has no shapeFrame: the shape then routes unrotated.
+function libavoidShapeFrame(graph, cell)
+{
+  if (typeof AvoidRouting.shapeFrame !== 'function') return null;
+
+  var state = graph.view.getState(cell);
+
+  return AvoidRouting.shapeFrame(graph.getCellStyle(cell),
+    state != null && state.shape != null && state.shape.stencil != null);
 }
 
 /**
@@ -1765,6 +5880,232 @@ function libavoidJettyFor(style, source)
  * in absolute coords) and write-back — incl. fixed connection points (directed
  * pins) and per-end jetty stubs, like the editor's routeCells.
  */
+// Candidate pins of a floating edge end for libavoid: the middle of each
+// side, directed off it (AvoidRouting.DIR: up 1, right 8, down 2, left 4).
+var LIBAVOID_SIDE_MIDPOINTS = [{ x: 0.5, y: 0, dir: 1 }, { x: 1, y: 0.5, dir: 8 },
+  { x: 0.5, y: 1, dir: 2 }, { x: 0, y: 0.5, dir: 4 }];
+
+/**
+ * Whether the routing pass reroutes an edge: right-angle edges (an
+ * orthogonal, elbow, entity-relation or segment edge style) are routed.
+ * Straight and curved lines are a choice the diagram type makes (use cases,
+ * network links, state transitions, mind maps) that orthogonal routes would
+ * undo, so they stay as drawn.
+ *
+ * @param {Object} style - the edge's cell style
+ * @returns {boolean}
+ */
+function libavoidRoutesEdge(style)
+{
+  var es = mxUtils.getValue(style, 'edgeStyle', 'none');
+
+  return style.curved != 1 && (es == 'orthogonalEdgeStyle' || es == 'elbowEdgeStyle' ||
+    es == 'entityRelationEdgeStyle' || es == 'segmentEdgeStyle' || es == 'sideToSideEdgeStyle' ||
+    es == 'topToBottomEdgeStyle');
+}
+
+/**
+ * Whether a single candidate pin sits off its side's middle.
+ *
+ * @param {Array<{x:number,y:number}>} pins
+ * @returns {boolean}
+ */
+function libavoidOffMidPin(pins)
+{
+  if (pins == null || pins.length != 1)
+  {
+    return false;
+  }
+
+  var p = pins[0];
+
+  return (p.y == 0 || p.y == 1) ? p.x != 0.5 : p.y != 0.5;
+}
+
+/**
+ * Whether a cell is a row of a table: an ER column or a class attribute in a
+ * stacked container. A row's top and bottom border the rows next to it, so an
+ * edge may only meet it on its left or right side.
+ *
+ * @param {Graph} graph
+ * @param {mxCell} cell
+ * @returns {boolean}
+ */
+function libavoidIsTableRow(graph, cell)
+{
+  var parent = (cell != null) ? graph.getModel().getParent(cell) : null;
+
+  if (parent == null || !graph.getModel().isVertex(parent))
+  {
+    return false;
+  }
+
+  var ps = graph.getCellStyle(parent);
+
+  return ps.childLayout == 'stackLayout' || ps.childLayout == 'tableLayout' || ps.shape == 'table' ||
+    ps.shape == 'tableRow';
+}
+
+/**
+ * The side pins of a table row towards the other end: the facing side when
+ * the other end is beside the table, both sides when it is above or below.
+ *
+ * @param {{x:number,y:number,w:number,h:number}} rb - the row's bounds
+ * @param {{x:number,y:number,w:number,h:number}} ob - the other end's bounds
+ * @returns {Array}
+ */
+function libavoidRowPins(rb, ob)
+{
+  var east = LIBAVOID_SIDE_MIDPOINTS[1], west = LIBAVOID_SIDE_MIDPOINTS[3];
+
+  if (ob.x > rb.x + rb.w)
+  {
+    return [east];
+  }
+  else if (ob.x + ob.w < rb.x)
+  {
+    return [west];
+  }
+
+  return [east, west];
+}
+
+/**
+ * The side midpoints a floating end may use: the sides of each shape that face
+ * the other, as draw.io's orthogonal edge style draws them. Shapes stacked
+ * vertically connect bottom to top, shapes side by side connect side to side,
+ * and a diagonal pair gets both facing sides (an L). Libavoid alone takes the
+ * route with the fewest bends, which enters a shape below from its side, so a
+ * load balancer's edges to the two servers under it come out of its bottom
+ * and turn into the servers' sides. When another shape blocks the corridor
+ * between the two (a loop back along a flowchart's column), every side is
+ * allowed, so the route can go around.
+ *
+ * @param {{x:number,y:number,w:number,h:number}} sb - source bounds
+ * @param {{x:number,y:number,w:number,h:number}} tb - target bounds
+ * @param {Array<{id:string,x:number,y:number,w:number,h:number}>} vertices
+ * @param {string} sid - source id
+ * @param {string} tid - target id
+ * @returns {{source: Array, target: Array}}
+ */
+function libavoidFacingPins(sb, tb, vertices, sid, tid)
+{
+  var all = { source: LIBAVOID_SIDE_MIDPOINTS, target: LIBAVOID_SIDE_MIDPOINTS };
+  var gapX = Math.max(tb.x - (sb.x + sb.w), sb.x - (tb.x + tb.w));
+  var gapY = Math.max(tb.y - (sb.y + sb.h), sb.y - (tb.y + tb.h));
+  var down = tb.y > sb.y + sb.h;
+  var right = tb.x > sb.x + sb.w;
+  var top = LIBAVOID_SIDE_MIDPOINTS[0], east = LIBAVOID_SIDE_MIDPOINTS[1];
+  var bottom = LIBAVOID_SIDE_MIDPOINTS[2], west = LIBAVOID_SIDE_MIDPOINTS[3];
+  var corridor = null;
+  var pins = null;
+
+  // Shapes that overlap across the gap connect with a straight line through
+  // the middle of the overlap (a service under a wide gateway bar), as
+  // draw.io's orthogonal edge style does; a narrow overlap uses the sides'
+  // midpoints and bends
+  var ox0 = Math.max(sb.x, tb.x), ox1 = Math.min(sb.x + sb.w, tb.x + tb.w);
+  var oy0 = Math.max(sb.y, tb.y), oy1 = Math.min(sb.y + sb.h, tb.y + tb.h);
+
+  if (gapY > 0 && gapX <= 0)
+  {
+    if (ox1 - ox0 >= 20)
+    {
+      var cx = (ox0 + ox1) / 2;
+      pins = { source: [{ x: (cx - sb.x) / sb.w, y: down ? 1 : 0, dir: down ? 2 : 1 }],
+        target: [{ x: (cx - tb.x) / tb.w, y: down ? 0 : 1, dir: down ? 1 : 2 }] };
+    }
+    else
+    {
+      pins = { source: [down ? bottom : top], target: [down ? top : bottom] };
+    }
+
+    corridor = { x: ox0, y: Math.min(sb.y + sb.h, tb.y + tb.h), w: ox1 - ox0, h: gapY };
+  }
+  else if (gapX > 0 && gapY <= 0)
+  {
+    if (oy1 - oy0 >= 20)
+    {
+      var cy = (oy0 + oy1) / 2;
+      pins = { source: [{ x: right ? 1 : 0, y: (cy - sb.y) / sb.h, dir: right ? 8 : 4 }],
+        target: [{ x: right ? 0 : 1, y: (cy - tb.y) / tb.h, dir: right ? 4 : 8 }] };
+    }
+    else
+    {
+      pins = { source: [right ? east : west], target: [right ? west : east] };
+    }
+
+    corridor = { x: Math.min(sb.x + sb.w, tb.x + tb.w), y: oy0, w: gapX, h: oy1 - oy0 };
+  }
+  else if (gapX > 0 && gapY > 0)
+  {
+    return { source: [down ? bottom : top, right ? east : west],
+      target: [down ? top : bottom, right ? west : east] };
+  }
+  else
+  {
+    return all;
+  }
+
+  for (var i = 0; i < vertices.length; i++)
+  {
+    var v = vertices[i];
+
+    if (v.id == sid || v.id == tid)
+    {
+      continue;
+    }
+
+    // Shapes around the source or target (containers, background bands)
+    // don't block the way between them
+    var enclosing = function(b)
+    {
+      return v.x <= b.x && v.y <= b.y && v.x + v.w >= b.x + b.w && v.y + v.h >= b.y + b.h;
+    };
+
+    if (!enclosing(sb) && !enclosing(tb) && v.x < corridor.x + corridor.w && v.x + v.w > corridor.x &&
+      v.y < corridor.y + corridor.h && v.y + v.h > corridor.y)
+    {
+      return all;
+    }
+  }
+
+  return pins;
+}
+
+// The label of a vertex with labelPerimeter=1 placed outside the shape on one
+// side, as the routing core takes it (AvoidRouting.withOutsideLabels): the
+// side and the label box in absolute model coordinates, placed relative to
+// the vertex bounds b. The core then routes around the label and ends edges
+// on that side at its far edge, where draw.io ends them. null for other
+// vertices, and with a viewer from before labelPerimeter.
+function libavoidOutsideLabel(graph, cell, b)
+{
+  var view = graph.view;
+
+  if (typeof view.getLabelPerimeterSide !== 'function')
+  {
+    return null;
+  }
+
+  var state = view.getState(cell);
+  var side = view.getLabelPerimeterSide(state);
+
+  if (side == null)
+  {
+    return null;
+  }
+
+  var bb = state.text.boundingBox;
+  var sc = view.scale;
+
+  return { side: (side == mxConstants.DIRECTION_SOUTH) ? 'S' :
+    ((side == mxConstants.DIRECTION_NORTH) ? 'N' :
+    ((side == mxConstants.DIRECTION_EAST) ? 'E' : 'W')),
+    x: b.x + (bb.x - state.x) / sc, y: b.y + (bb.y - state.y) / sc,
+    w: bb.width / sc, h: bb.height / sc };
+}
+
 function routeWithLibavoid(graph, Avoid)
 {
   var model = graph.getModel();
@@ -1785,10 +6126,21 @@ function routeWithLibavoid(graph, Avoid)
       var b = getAbsoluteModelBounds(graph, c);
       if (b != null && b.w > 0 && b.h > 0)
       {
-        vertices.push({ id: id, x: b.x, y: b.y, w: b.w, h: b.h });
+        // Unrotated bounds plus the style's transform: the core turns them
+        // into the drawn box.
+        var v = { id: id, x: b.x, y: b.y, w: b.w, h: b.h,
+          frame: libavoidShapeFrame(graph, c) };
+        var label = libavoidOutsideLabel(graph, c, b);
+
+        if (label != null)
+        {
+          v.label = label;
+        }
+
+        vertices.push(v);
       }
     }
-    else if (c.edge)
+    else if (c.edge && libavoidRoutesEdge(graph.getCellStyle(c)))
     {
       var s = model.getTerminal(c, true);
       var t = model.getTerminal(c, false);
@@ -1796,10 +6148,17 @@ function routeWithLibavoid(graph, Avoid)
       {
         // Fixed connection points (exitX/entryX…) route via directed pins and
         // the per-end jettySize gives their minimum stub — like the editor.
+        // A floating end gets a pin at the middle of each side instead of the
+        // shape's centre, where every edge leaving the shape would share its
+        // first segment; the core nudges those apart (nudgeShapeSegments).
         var st = graph.getCellStyle(c);
+        var sc = libavoidFixedConstraint(st, true);
+        var tc = libavoidFixedConstraint(st, false);
         edges.push({ id: id, source: s.id, target: t.id,
-          sourceConstraint: libavoidFixedConstraint(st, true),
-          targetConstraint: libavoidFixedConstraint(st, false),
+          sourceConstraint: sc,
+          targetConstraint: tc,
+          sourcePoints: (sc == null) ? LIBAVOID_SIDE_MIDPOINTS : null,
+          targetPoints: (tc == null) ? LIBAVOID_SIDE_MIDPOINTS : null,
           sourceJetty: libavoidJettyFor(st, true),
           targetJetty: libavoidJettyFor(st, false) });
         edgeCells[id] = c;
@@ -1807,7 +6166,47 @@ function routeWithLibavoid(graph, Avoid)
     }
   }
 
-  var routes = AvoidRouting.computeRoutes(Avoid, vertices, edges);
+  // Floating ends use the sides that face the other end (see
+  // libavoidFacingPins); needs every vertex's bounds, so after the loop
+  var boundsById = {};
+
+  for (var i = 0; i < vertices.length; i++)
+  {
+    boundsById[vertices[i].id] = vertices[i];
+  }
+
+  for (var i = 0; i < edges.length; i++)
+  {
+    var e = edges[i];
+    var sb = boundsById[e.source], tb = boundsById[e.target];
+
+    if (sb != null && tb != null && (e.sourcePoints != null || e.targetPoints != null))
+    {
+      var facing = libavoidFacingPins(sb, tb, vertices, e.source, e.target);
+
+      if (e.sourcePoints != null)
+      {
+        e.sourcePoints = libavoidIsTableRow(graph, model.getCell(e.source)) ?
+          libavoidRowPins(sb, tb) : facing.source;
+      }
+
+      if (e.targetPoints != null)
+      {
+        e.targetPoints = libavoidIsTableRow(graph, model.getCell(e.target)) ?
+          libavoidRowPins(tb, sb) : facing.target;
+      }
+    }
+  }
+
+  var routes = AvoidRouting.computeRoutes(Avoid, vertices, edges,
+    { nudgeShapeSegments: true });
+  var edgeById = {};
+
+  for (var i = 0; i < edges.length; i++)
+  {
+    edgeById[edges[i].id] = edges[i];
+  }
+
   var routedIds = Object.keys(routes);
   if (routedIds.length === 0) return false;
 
@@ -1855,6 +6254,28 @@ function routeWithLibavoid(graph, Avoid)
         style = mxUtils.setStyle(style, 'jettySize', 'auto');
       }
       style = mxUtils.setStyle(style, 'html', '1');
+
+      // A straight route has no bend points to write, and a floating end
+      // would then connect centre to centre; when it leaves or enters off a
+      // side's middle (aligned on the overlap of two shapes, see
+      // libavoidFacingPins), its pins become the edge's connection points
+      var pe = edgeById[routedIds[i]];
+
+      if (wps.length == 0 && pe != null && (libavoidOffMidPin(pe.sourcePoints) || libavoidOffMidPin(pe.targetPoints)))
+      {
+        if (pe.sourcePoints != null && pe.sourcePoints.length == 1)
+        {
+          style = mxUtils.setStyle(style, 'exitX', pe.sourcePoints[0].x);
+          style = mxUtils.setStyle(style, 'exitY', pe.sourcePoints[0].y);
+        }
+
+        if (pe.targetPoints != null && pe.targetPoints.length == 1)
+        {
+          style = mxUtils.setStyle(style, 'entryX', pe.targetPoints[0].x);
+          style = mxUtils.setStyle(style, 'entryY', pe.targetPoints[0].y);
+        }
+      }
+
       model.setStyle(edge, style);
     }
   }
@@ -1866,6 +6287,215 @@ function routeWithLibavoid(graph, Avoid)
   graph.view.validate();
   console.log('[libavoid] routed ' + routedIds.length + ' edge(s)');
   return true;
+}
+
+/**
+ * Whether an edge, as the built-in router draws it, runs through a shape it
+ * doesn't connect, through the label of a shape that sits outside it (an
+ * icon's name) or through the title of a lane. Placed XML without a routing
+ * pass is routed with libavoid when this holds: the model can't see where
+ * the basic router draws its lines, and a wire through a box is the defect a
+ * reader notices first.
+ *
+ * @param {Graph} graph
+ * @param {Array} [found] - for the layout check: every crossing is collected
+ *   as { edge, cell, label } instead of stopping at the first, and the edges
+ *   are the connectors it follows (see layoutCheckedConnector), not the ones the
+ *   routing pass would reroute.
+ * @returns {boolean}
+ */
+function edgesCrossShapes(graph, found)
+{
+  var model = graph.getModel();
+  var view = graph.view;
+  var s = view.scale || 1;
+  var obstacles = [];
+  var edges = [];
+
+  function vertexChildren(cell)
+  {
+    var n = 0;
+
+    for (var i = 0; i < model.getChildCount(cell); i++)
+    {
+      if (model.isVertex(model.getChildAt(cell, i))) n++;
+    }
+
+    return n;
+  }
+
+  function isTextLike(style)
+  {
+    return style.shape == 'text' || (mxUtils.getValue(style, 'fillColor', 'none') == 'none' &&
+      mxUtils.getValue(style, 'strokeColor', 'none') == 'none' && style.shape != 'image' &&
+      String(style.shape || '').indexOf('mxgraph.') != 0);
+  }
+
+  function isTable(style)
+  {
+    return style.childLayout == 'stackLayout' || style.childLayout == 'tableLayout' || style.shape == 'table';
+  }
+
+  function related(a, b)
+  {
+    return a != null && b != null && (model.isAncestor(a, b) || model.isAncestor(b, a));
+  }
+
+  // Does the segment p-q pass through the box r (Liang-Barsky)?
+  function crosses(p, q, r)
+  {
+    var dx = q.x - p.x, dy = q.y - p.y, t0 = 0, t1 = 1;
+    var P = [-dx, dx, -dy, dy];
+    var Q = [p.x - r.x, r.x + r.w - p.x, p.y - r.y, r.y + r.h - p.y];
+
+    if (r.w <= 0 || r.h <= 0) return false;
+
+    for (var i = 0; i < 4; i++)
+    {
+      if (P[i] == 0)
+      {
+        if (Q[i] <= 0) return false;
+      }
+      else
+      {
+        var t = Q[i] / P[i];
+
+        if (P[i] < 0)
+        {
+          if (t > t1) return false;
+          if (t > t0) t0 = t;
+        }
+        else
+        {
+          if (t < t0) return false;
+          if (t < t1) t1 = t;
+        }
+      }
+    }
+
+    return t1 - t0 > 1e-6;
+  }
+
+  function box(x, y, w, h, d)
+  {
+    return { x: x + d, y: y + d, w: w - 2 * d, h: h - 2 * d };
+  }
+
+  function encloses(r, cell)
+  {
+    var st = (cell != null) ? view.getState(cell) : null;
+
+    return st != null && r.x <= st.x && r.y <= st.y && r.x + r.w >= st.x + st.width && r.y + r.h >= st.y + st.height;
+  }
+
+  for (var id in model.cells)
+  {
+    var cell = model.cells[id];
+    var state = view.getState(cell);
+
+    if (state == null || !graph.isCellVisible(cell))
+    {
+      continue;
+    }
+
+    // Straight and curved lines are a choice (use cases, mind maps) that the
+    // orthogonal routes of the pass would undo. The layout check (found)
+    // looks at every connector, straight lines too, but not at lines that
+    // aren't connected at both ends (axes, wires, timelines) nor at sequence
+    // messages, which cross the lifelines between their ends by design.
+    if (model.isEdge(cell))
+    {
+      if (state.absolutePoints != null && state.absolutePoints.length > 1 &&
+        ((found == null && libavoidRoutesEdge(state.style)) ||
+        (found != null && layoutCheckedConnector(graph, cell, state.style))))
+      {
+        edges.push(state);
+      }
+
+      continue;
+    }
+
+    if (!model.isVertex(cell) || model.isEdge(model.getParent(cell)))
+    {
+      continue;
+    }
+
+    var style = state.style;
+    var parentState = view.getState(model.getParent(cell));
+    var inTable = parentState != null && model.isVertex(parentState.cell) && isTable(parentState.style);
+    var children = vertexChildren(cell);
+    var textLike = isTextLike(style);
+
+    if (!inTable && ((children == 0 && !textLike) || (children > 0 && isTable(style))))
+    {
+      var r = box(state.x, state.y, state.width, state.height, 3 * s);
+
+      // The layout check tests round and diamond shapes by the box inside
+      // them: a line past the corner of the bounds doesn't touch the shape
+      if (found != null && (style.shape == 'ellipse' || style.shape == 'doubleEllipse' ||
+        style.shape == 'rhombus' || style.ellipse == 1 || String(style.perimeter).indexOf('ellipse') == 0))
+      {
+        var f = (style.shape == 'rhombus') ? 0.25 : 0.15;
+        r = box(state.x + f * state.width, state.y + f * state.height,
+          (1 - 2 * f) * state.width, (1 - 2 * f) * state.height, s);
+      }
+
+      obstacles.push({ cell: cell, r: r, own: false });
+    }
+
+    // Outside labels and the text of titles and notes
+    var bb = (state.text != null && graph.getLabel(cell) != '') ? state.text.boundingBox : null;
+
+    if (bb != null && children == 0 && !inTable && (textLike || bb.y >= state.y + state.height - 2 ||
+      bb.y + bb.height <= state.y + 2 || bb.x >= state.x + state.width - 2 || bb.x + bb.width <= state.x + 2))
+    {
+      obstacles.push({ cell: cell, r: box(bb.x, bb.y, bb.width, bb.height, 2 * s), own: !textLike });
+    }
+
+    // The title of a lane or titled container (its text, not the whole
+    // band: an edge to a member crosses the band)
+    if (children > 0 && !isTable(style) && style.shape == 'swimlane' && bb != null)
+    {
+      obstacles.push({ cell: cell, r: box(bb.x, bb.y, bb.width, bb.height, 1), own: true });
+    }
+  }
+
+  for (var i = 0; i < edges.length; i++)
+  {
+    var e = edges[i];
+    var pts = e.absolutePoints;
+    var src = model.getTerminal(e.cell, true);
+    var tgt = model.getTerminal(e.cell, false);
+
+    for (var j = 0; j < obstacles.length; j++)
+    {
+      var o = obstacles[j];
+
+      // An edge may cross the outside label of its own end; it may not
+      // cross its own shapes or their containers, nor shapes drawn around an
+      // end (a background band)
+      if (!o.own && (related(o.cell, src) || related(o.cell, tgt) || encloses(o.r, src) || encloses(o.r, tgt)))
+      {
+        continue;
+      }
+
+      for (var k = 1; k < pts.length; k++)
+      {
+        if (pts[k - 1] != null && pts[k] != null && crosses(pts[k - 1], pts[k], o.r))
+        {
+          if (found == null)
+          {
+            return true;
+          }
+
+          found.push({ edge: e.cell, cell: o.cell, label: o.own });
+          break;
+        }
+      }
+    }
+  }
+
+  return found != null && found.length > 0;
 }
 
 /**
@@ -1916,6 +6546,8 @@ function runRoutingPass(graph, onComplete)
       {
         fadeInAllEdgesAfterMorph(graph);
       });
+
+      routingApplied = true;
 
       try
       {
@@ -1978,7 +6610,7 @@ var mermaidClassDefFitFired = false;
  * model without any GraphViewer viewport side effects. Returns updated
  * pendingEdges array. Ported from GraphViewer.prototype.mergeXmlDelta.
  */
-function streamMergeXmlDelta(graph, pendingEdges, xmlNode)
+function streamMergeXmlDelta(graph, pendingEdges, xmlNode, moveCells)
 {
   if (graph == null || xmlNode == null) return pendingEdges;
 
@@ -2054,6 +6686,24 @@ function streamMergeXmlDelta(graph, pendingEdges, xmlNode)
           existing.edge = decoded.edge;
           graph.view.clear(existing, false, false);
           graph.view.invalidate(existing, true, false);
+        }
+
+        // A cell that changed its parent. A description is laid out whole
+        // each time it grows (create_semantic_diagram), and a node names
+        // its lane or group, or the lanes themselves arrive, only later in
+        // the stream; an edge follows its terminals into their container.
+        // Streamed XML only grows and never moves a cell, so only the
+        // merges of a description ask for this. The parent is looked up in
+        // the live model, as in streamInsertCell.
+        if (moveCells && decoded.parent != null && decoded.parent.id != null)
+        {
+          var movedTo = model.getCell(decoded.parent.id);
+
+          if (movedTo != null && movedTo !== existing && movedTo !== model.getParent(existing) &&
+              !model.isAncestor(existing, movedTo))
+          {
+            model.add(movedTo, existing);
+          }
         }
 
         if (decoded.style != null && decoded.style !== existing.style)
@@ -2351,6 +7001,64 @@ function findNewCellIds(model, prevIds)
 function collectCellIdsFromXml(xmlNode)
 {
   var ids = {};
+  var list = listCellIdsFromXml(xmlNode);
+
+  for (var i = 0; i < list.length; i++)
+  {
+    ids[list[i]] = true;
+  }
+
+  return ids;
+}
+
+/**
+ * Moves the cells of the model into the order of an mxGraphModel XML
+ * node, under each parent. Streaming adds every new cell at the end of
+ * its parent, so a cell that first appears in a later partial is drawn
+ * over cells the XML puts in front of it: the edges of a Mermaid git
+ * graph, which the converter places behind the commits and their
+ * labels, ended up on top of them. Cells that aren't in the XML follow
+ * the ones that are.
+ */
+function orderCellsAsInXml(graph, xmlNode)
+{
+  var model = graph.getModel();
+  var ids = listCellIdsFromXml(xmlNode);
+  var nextIndex = Object.create(null);
+
+  model.beginUpdate();
+  try
+  {
+    for (var i = 0; i < ids.length; i++)
+    {
+      var cell = model.getCell(ids[i]);
+      var parent = (cell != null) ? model.getParent(cell) : null;
+
+      if (parent == null) continue;
+
+      var index = nextIndex[parent.id] || 0;
+
+      if (model.getChildAt(parent, index) !== cell)
+      {
+        model.add(parent, cell, index);
+      }
+
+      nextIndex[parent.id] = index + 1;
+    }
+  }
+  finally
+  {
+    model.endUpdate();
+  }
+}
+
+/**
+ * Returns the cell IDs declared in an mxGraphModel XML node, in
+ * document order.
+ */
+function listCellIdsFromXml(xmlNode)
+{
+  var ids = [];
   if (xmlNode == null) return ids;
 
   var rootEl = null;
@@ -2379,7 +7087,7 @@ function collectCellIdsFromXml(xmlNode)
       var inner = n.getElementsByTagName('mxCell');
       if (inner.length > 0) idAttr = inner[0].getAttribute('id');
     }
-    if (idAttr != null) ids[idAttr] = true;
+    if (idAttr != null) ids.push(idAttr);
   }
   return ids;
 }
@@ -2578,7 +7286,12 @@ function flushCellAnimations(graph)
     var state = graph.view.getState(cell);
     var hasBounds = state != null && (state.width > 1 || state.height > 1);
 
-    if (!cell.edge && !hasBounds)
+    // A label on an edge (a child vertex with a relative geometry, like a
+    // UML multiplicity) has no size of its own: it is ready once it has a
+    // state, or it would stay hidden for good
+    var onEdge = graph.model.isEdge(graph.model.getParent(cell));
+
+    if (!cell.edge && !hasBounds && !(onEdge && state != null))
     {
       // Vertex without proper bounds — geometry not yet streamed
       deferred.push(ids[i]);
@@ -2635,6 +7348,13 @@ function flushCellAnimations(graph)
     var vs = graph.view.getState(vCell);
     if (vs == null) continue;
     var delaySec = (schedule.vertexDelay[vCell.id] || 0) / 1000;
+    var vParent = graph.model.getParent(vCell);
+
+    // A label on an edge appears with the edge's own label, after the line
+    if (graph.model.isEdge(vParent) && schedule.edgeDelay[vParent.id] != null)
+    {
+      delaySec = schedule.edgeDelay[vParent.id] / 1000 + 0.4;
+    }
 
     // 400 ms = pop-in transition duration in popInVertexNode. Cells whose
     // geometry shifts inside this window get their morph deferred until
@@ -3303,17 +8023,58 @@ function fadeInAllEdgesAfterMorph(graph)
 // while staying compact enough that the user doesn't see a big empty
 // frame for one or two cells.
 var STREAM_VIEWPORT_MIN_HEIGHT = 200;
-// Hard cap on the iframe height in inline mode. The host grows the
-// iframe in response to sendSizeChanged but doesn't honor shrinks,
-// so we have to start conservative — anything taller than this would
-// push the chat prompt off-screen on typical laptop viewports.
-// Must match the CSS max-height on #diagram-container.streaming
-// (--inline-max-h) so the JS fit math agrees with the rendered height.
-// The Expand toolbar button bumps this to STREAM_VIEWPORT_MAX_HEIGHT_EXPANDED
-// for diagrams where 480 px clips a tall layout.
-var STREAM_VIEWPORT_MAX_HEIGHT_INLINE = 480;
-var STREAM_VIEWPORT_MAX_HEIGHT_INLINE_DEFAULT = 480;
+// Cap on the iframe height in inline mode. The iframe grows to the
+// diagram's natural height up to this cap; above it, the camera scales
+// the diagram down. A fixed 480 px shrank tall flowcharts and sequence
+// diagrams until their labels were unreadable (the 2026-10-16 benchmark
+// spike scored draw.io's readability below Excalidraw's 621 px view for
+// exactly that), so the cap is now up to STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MAX,
+// at most STREAM_VIEWPORT_INLINE_SCREEN_SHARE of the screen so a small
+// laptop still shows the prompt box below the diagram, and never below
+// the old 480 px (see inlineHeightCap). Diagrams that need less still
+// take only their natural height. Hosts resize the iframe both ways on
+// sendSizeChanged, Claude.ai included, so a tall start costs nothing.
+// --inline-max-h (the CSS max-height of #diagram-container.streaming) is
+// set to the same value so the JS fit math agrees with the rendered
+// height. The Expand toolbar button switches to STREAM_VIEWPORT_MAX_HEIGHT_EXPANDED.
+var STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MIN = 480;
+var STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MAX = 800;
+var STREAM_VIEWPORT_INLINE_SCREEN_SHARE = 0.9;
+// Smallest scale a diagram settles at inline: 12 px labels stay 9 px.
+// When fitting a tall diagram whole would shrink it further, the view
+// shows its top at this scale instead (see computeDefaultViewTransform),
+// with a fade at the bottom edge; dragging or the Fit button shows the rest.
+var STREAM_READABLE_MIN_SCALE = 0.75;
+var STREAM_VIEWPORT_MAX_HEIGHT_INLINE_DEFAULT = inlineHeightCap();
+var STREAM_VIEWPORT_MAX_HEIGHT_INLINE = STREAM_VIEWPORT_MAX_HEIGHT_INLINE_DEFAULT;
 var STREAM_VIEWPORT_MAX_HEIGHT_EXPANDED = 1000;
+// The host's containerDimensions height last written to the console.
+var lastLoggedHostMaxH;
+document.documentElement.style.setProperty('--inline-max-h',
+  STREAM_VIEWPORT_MAX_HEIGHT_INLINE_DEFAULT + 'px');
+
+/**
+ * The inline height cap for this screen: STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MAX,
+ * at most STREAM_VIEWPORT_INLINE_SCREEN_SHARE of the screen's available
+ * height, and never below STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MIN. It reads
+ * the screen, not the iframe: the iframe's height follows our own
+ * sendSizeChanged and would feed back.
+ */
+function inlineHeightCap()
+{
+  var cap = STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MAX;
+  var screenH = (window.screen != null) ? window.screen.availHeight : 0;
+
+  if (screenH > 0)
+  {
+    cap = Math.min(cap, Math.round(screenH * STREAM_VIEWPORT_INLINE_SCREEN_SHARE));
+  }
+
+  cap = Math.max(cap, STREAM_VIEWPORT_MAX_HEIGHT_INLINE_MIN);
+  console.log('[inline-height] cap ' + cap + ' px (screen.availHeight ' + screenH + ')');
+
+  return cap;
+}
 // Padding around the focus bbox at fit-whole, in container pixels.
 var STREAM_VIEWPORT_PADDING = 24;
 // Minimum scale clamp — large diagrams need to zoom out enough that
@@ -3433,20 +8194,61 @@ var viewTransform = { scale: 1, tx: 0, ty: 0 };
 var viewTransformSvg = null;
 
 /**
+ * The box of a vertex's label in diagram units when the label is drawn
+ * outside the shape (verticalLabelPosition / labelPosition), or null: also
+ * while the cell has no rendered label yet. x and y are the cell's absolute
+ * position.
+ */
+function outsideLabelBox(model, cell, x, y)
+{
+  if (streamGraph == null || streamGraph.getModel() !== model || !model.isVertex(cell))
+  {
+    return null;
+  }
+
+  var state = streamGraph.view.getState(cell);
+
+  if (state == null || state.text == null || state.text.boundingBox == null || state.style == null)
+  {
+    return null;
+  }
+
+  var vertical = mxUtils.getValue(state.style, 'verticalLabelPosition', 'middle');
+  var horizontal = mxUtils.getValue(state.style, 'labelPosition', 'center');
+
+  if (vertical == 'middle' && horizontal == 'center')
+  {
+    return null;
+  }
+
+  var bb = state.text.boundingBox;
+  var sc = streamGraph.view.scale || 1;
+
+  if (!(bb.width > 0) || !(bb.height > 0) || !isFinite(bb.x) || !isFinite(bb.y))
+  {
+    return null;
+  }
+
+  return { x: x + (bb.x - state.x) / sc, y: y + (bb.y - state.y) / sc, w: bb.width / sc, h: bb.height / sc };
+}
+
+/**
  * Compute the bbox of cells (in model-space, with parent offsets) from
- * an array of cell IDs. Returns null when no usable geometry was found.
+ * an array of cell IDs: the shapes, the labels drawn outside of them and the
+ * bends of the edges. Returns null when no usable geometry was found.
  */
 function computeCellsBBox(model, ids)
 {
   var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   var any = false;
+  var bends = [];
 
   for (var i = 0; i < ids.length; i++)
   {
     var cell = model.getCell(ids[i]);
     if (cell == null || !cell.visible) continue;
     var geo = cell.geometry;
-    if (geo == null || geo.relative) continue;
+    if (geo == null) continue;
 
     var ox = 0, oy = 0;
     var p = model.getParent(cell);
@@ -3462,6 +8264,26 @@ function computeCellsBBox(model, ids)
       p = model.getParent(p);
     }
 
+    // The bends of an edge: a line that runs around the shapes is part of
+    // the diagram too, and a fit by the shapes alone cuts it off.
+    if (model.isEdge(cell))
+    {
+      for (var j = 0; geo.points != null && j < geo.points.length; j++)
+      {
+        var wx = geo.points[j].x + ox;
+        var wy = geo.points[j].y + oy;
+
+        if (isFinite(wx) && isFinite(wy))
+        {
+          bends.push({ x: wx, y: wy });
+        }
+      }
+
+      continue;
+    }
+
+    if (geo.relative) continue;
+
     var x1 = geo.x + ox;
     var y1 = geo.y + oy;
     var x2 = x1 + (geo.width || 0);
@@ -3472,9 +8294,30 @@ function computeCellsBBox(model, ids)
     if (x2 > maxX) maxX = x2;
     if (y2 > maxY) maxY = y2;
     any = true;
+
+    // A label outside its shape (an icon's name below it) belongs to the
+    // shape: without it the fit cuts the names of the bottom row off.
+    var lb = outsideLabelBox(model, cell, x1, y1);
+
+    if (lb != null)
+    {
+      if (lb.x < minX) minX = lb.x;
+      if (lb.y < minY) minY = lb.y;
+      if (lb.x + lb.w > maxX) maxX = lb.x + lb.w;
+      if (lb.y + lb.h > maxY) maxY = lb.y + lb.h;
+    }
   }
 
   if (!any) return null;
+
+  for (var k = 0; k < bends.length; k++)
+  {
+    if (bends[k].x < minX) minX = bends[k].x;
+    if (bends[k].y < minY) minY = bends[k].y;
+    if (bends[k].x > maxX) maxX = bends[k].x;
+    if (bends[k].y > maxY) maxY = bends[k].y;
+  }
+
   return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
 }
 
@@ -4086,6 +8929,18 @@ function streamFollowNewCells(graph, immediate, skipResize)
   if (recentIds.length === 0)
   {
     targetTy -= (STREAM_BOTTOM_GUTTER / 2) / targetScale;
+
+    // Nothing left to follow: settle on the default view, which is the
+    // readable top view for a tall diagram inline. Without this, the
+    // window resize that follows the host's size change zooms the
+    // camera back out to fit-whole and the labels shrink again.
+    var defaultView = computeDefaultViewTransform();
+    if (defaultView != null)
+    {
+      targetScale = defaultView.s;
+      targetTx = defaultView.tx;
+      targetTy = defaultView.ty;
+    }
   }
 
   // Skip when the target equals the current transform. CRITICAL for
@@ -4148,6 +9003,15 @@ function endStreaming()
     deferredAnimTimer = null;
   }
 
+  // Before the graph goes: the highlights are drawn on it
+  clearSelectionState();
+  hideViewerTools();
+
+  if (customViewerInteractive)
+  {
+    viewerDiag.resets++;
+  }
+
   if (streamGraph != null)
   {
     streamGraph.destroy();
@@ -4160,15 +9024,25 @@ function endStreaming()
   containerEl.style.height = '';
   streamingInitialized = false;
   customViewerInteractive = false;
+  refreshViewerDiag();
   mermaidEarlyFinalizeFired = false;
   mermaidClassDefFitFired = false;
   lastMergedMermaidText = null;
   lastConvertedMermaidText = null;
   lastConvertedMermaidXml = null;
   currentMermaidText = null;
+  currentSourceFormat = null;
+  currentPlantUmlText = null;
+  lastSourceConversion = null;
+  sourceRender = null;
+  lastConvertKey = null;
   originalCellGeometries = null;
   originalCellStyles = null;
   currentLayoutState = 'none';
+  routingApplied = false;
+  modelContextSent = false;
+  fixLayoutAskedFor = {};
+  hideFixLayoutChip();
   if (layoutBtn != null) layoutBtn.style.display = 'none';
   dblclickZoomedIn = false;
   updateZoomFitButtonUi();
@@ -4216,9 +9090,10 @@ var lastFinalizedKey = null;
 function finalizeStreamingView(xml, opts)
 {
   opts = opts || {};
-  xml = absolutizeImageUrls(xml);
+  xml = expandDiagramShorthand(absolutizeImageUrls(xml)).xml;
 
-  var key = (xml || '') + '|' + (opts.postLayout || '') + '|' + (opts.routing || '') + '|' + (opts.replaceMode ? 'r' : '');
+  var key = (xml || '') + '|' + (opts.postLayout || '') + '|' + (opts.routing || '') + '|' + (opts.replaceMode ? 'r' : '') +
+    '|' + (opts.autoRoute ? 'a' : '');
   if (key === lastFinalizedKey)
   {
     return;
@@ -4235,7 +9110,7 @@ function finalizeStreamingView(xml, opts)
     {
       var doc = mxUtils.parseXml(xml);
       var prevIds = getModelCellIds(streamGraph.getModel());
-      streamPendingEdges = streamMergeXmlDelta(streamGraph, streamPendingEdges, doc.documentElement);
+      streamPendingEdges = streamMergeXmlDelta(streamGraph, streamPendingEdges, doc.documentElement, opts.described);
       var newIds = findNewCellIds(streamGraph.getModel(), prevIds);
 
       // Mermaid finalize: each parse is the complete state. Streaming
@@ -4243,12 +9118,16 @@ function finalizeStreamingView(xml, opts)
       // (e.g. accumulating Sankey totals), and the final parse may use
       // a different healing prefix than any partial — so cells from
       // earlier partials must be evicted before fitting, or the fit
-      // bbox includes stale geometry and Fit doesn't actually fit.
-      if (opts.replaceMode)
+      // bbox includes stale geometry and Fit doesn't actually fit. The
+      // same after the preview of a description, whose last partial may
+      // hold a node with an id that was still being written.
+      if (opts.replaceMode || opts.described)
       {
         var keepIds = collectCellIdsFromXml(doc.documentElement);
         removeOrphanCells(streamGraph, keepIds);
       }
+
+      orderCellsAsInXml(streamGraph, doc.documentElement);
 
       if (newIds.length > 0)
       {
@@ -4263,6 +9142,7 @@ function finalizeStreamingView(xml, opts)
   }
 
   commitDiagramXml(xml);
+  applyDiagramBackground(xml);
 
   // Reveal the toolbar BEFORE the final fit. The toolbar adds ~50 px
   // to the body, which the host then reflects back as a smaller
@@ -4274,6 +9154,7 @@ function finalizeStreamingView(xml, opts)
   document.getElementById('zoom-out-btn').style.display = '';
   document.getElementById('zoom-fit-btn').style.display = '';
   document.getElementById('expand-btn').style.display = '';
+  updateToolbarMenus();
 
   // Layout button: shown for diagrams where re-layout is meaningful —
   // explicit verticalFlow/horizontalFlow postLayout, or any mermaid
@@ -4336,7 +9217,7 @@ function finalizeStreamingView(xml, opts)
       // fixed point so the path is a clean zoom out, not a CSS
       // component-decomposition curve.
       resizeContainerToFit();
-      var t = computeFitWholeTransform();
+      var t = computeDefaultViewTransform();
       if (t != null)
       {
         animateCameraTo(t.s, t.tx, t.ty, 600, easeInOutCubic);
@@ -4388,7 +9269,7 @@ function finalizeStreamingView(xml, opts)
         {
           if (streamGraph == null) return;
           resizeContainerToFit();
-          var t2 = computeFitWholeTransform();
+          var t2 = computeDefaultViewTransform();
           if (t2 != null)
           {
             animateCameraTo(t2.s, t2.tx, t2.ty, 220, easeInOutCubic);
@@ -4406,7 +9287,7 @@ function finalizeStreamingView(xml, opts)
         recentVertexQueue = [];
         lastBatchSize = 0;
         resizeContainerToFit();
-        var t = computeFitWholeTransform();
+        var t = computeDefaultViewTransform();
         if (t != null)
         {
           // Match mxMorphing duration (12 steps × 30 ms = 360 ms).
@@ -4416,13 +9297,19 @@ function finalizeStreamingView(xml, opts)
     }
     catch (e) {}
   }
-  else if (opts.routing)
+  else if (opts.routing || (opts.autoRoute && edgesCrossShapes(streamGraph)))
   {
     // Routing without ELK: the author's (LLM's) vertex positions are kept;
     // libavoid only computes obstacle-avoiding paths for the edges. The
     // normal fit above already ran (no postLayout), and routing doesn't move
     // vertices, so no extra camera move is needed. applyRouting awaits router
-    // readiness internally, so no rAF gate here.
+    // readiness internally, so no rAF gate here. Placed XML without a pass
+    // gets one when a wire would run through a shape (edgesCrossShapes).
+    if (!opts.routing)
+    {
+      console.log('[libavoid] an edge crosses a shape, routing');
+    }
+
     runRoutingPass(streamGraph);
   }
 
@@ -4495,8 +9382,10 @@ function initStreamGraphFromXml(xml)
  */
 function enableViewerInteractivity(graph)
 {
+  showViewerTools();
   if (customViewerInteractive) return;
   customViewerInteractive = true;
+  refreshViewerDiag();
   containerEl.classList.add("custom-viewer");
 
   var dragging = false, dragMoved = false;
@@ -4514,6 +9403,9 @@ function enableViewerInteractivity(graph)
     // scroll); pen and other pointer types are ignored.
     if (e.pointerType !== 'mouse') return;
     if (e.button !== 0) return;
+    // The cursor tool selects instead: a click marks, a drag draws a
+    // rubberband, and a double-click doesn't zoom
+    if (viewerTool === 'select') return;
 
     // Manual double-click detection — the browser's dblclick event
     // fires unreliably once we call setPointerCapture, and we want
@@ -5120,11 +10012,207 @@ function resizeContainerToFit()
 }
 
 /**
- * Compute the (scale, tx, ty) that fits the whole diagram centered in
- * the current container. Mirrors the math in streamFollowNewCells for
- * the empty-recent-queue case.
+ * The part of the card the user sees: the last report of an
+ * IntersectionObserver on the container, { top, bottom, left, right } in
+ * px from the top left of its border box with the box's size then, or
+ * null before the first report and while none of it shows. With the
+ * implicit root the report is clipped by every frame and scrolling
+ * element around the card, also across origins. Inline, the host's chat
+ * scrolls the card, and Claude.ai leaves the chat at its end after
+ * fullscreen, so the top of a tall card is above what the chat shows:
+ * Fit and 1:1 placed the diagram in the whole card, with its title and
+ * first shapes out of sight and the visible part empty at the bottom.
  */
-function computeFitWholeTransform()
+var containerSeen = null;
+var containerSeenTimer = null;
+
+// Thresholds every half percent, so a report comes every few px of
+// scrolling (4 px on an 800 px card)
+var CONTAINER_SEEN_STEPS = 200;
+
+// A visible part smaller than this is too small to fit into: Fit and
+// 1:1 use the whole card then, as before
+var VISIBLE_AREA_MIN = 160;
+
+// The observer, and what waits for its next report (withVisibleContainerArea)
+var containerSeenObserver = null;
+var containerSeenWaiting = [];
+var containerSeenAskedAt = 0;
+var containerSeenWaitTimer = null;
+
+// How long Fit and 1:1 wait for that report before they use the whole card
+var CONTAINER_SEEN_WAIT_MS = 200;
+
+function watchContainerVisibility()
+{
+  if (typeof IntersectionObserver !== 'function') return;
+
+  var thresholds = [];
+
+  for (var i = 0; i <= CONTAINER_SEEN_STEPS; i++)
+  {
+    thresholds.push(i / CONTAINER_SEEN_STEPS);
+  }
+
+  try
+  {
+    var observer = new IntersectionObserver(function(entries)
+    {
+      var e = entries[entries.length - 1];
+      var b = e.boundingClientRect;
+      var r = e.intersectionRect;
+
+      containerSeen = (e.isIntersecting) ? { top: r.top - b.top, bottom: r.bottom - b.top,
+        left: r.left - b.left, right: r.right - b.left, w: b.width, h: b.height } : null;
+
+      if (containerSeenWaitTimer != null && e.time >= containerSeenAskedAt)
+      {
+        runContainerSeenWaiting(true);
+      }
+
+      // The fit button says "Fit to view" again once the fitted part
+      // scrolls; at most every 100 ms while it does
+      if (containerSeenTimer == null)
+      {
+        containerSeenTimer = setTimeout(function()
+        {
+          containerSeenTimer = null;
+          updateZoomFitButtonUi();
+        }, 100);
+      }
+    }, { threshold: thresholds });
+
+    observer.observe(containerEl);
+    containerSeenObserver = observer;
+
+    // Reports come only when the visible share crosses a threshold, so a
+    // card that changes size is observed anew for a fresh first report
+    if (typeof ResizeObserver === 'function')
+    {
+      new ResizeObserver(function()
+      {
+        observer.unobserve(containerEl);
+        observer.observe(containerEl);
+      }).observe(containerEl);
+    }
+  }
+  catch (e)
+  {
+    console.log('[fit] no visibility observer: ' + e.message);
+  }
+}
+
+watchContainerVisibility();
+
+/**
+ * Calls fn with the part of the card the user sees now, as
+ * visibleContainerArea gives it, for Fit and 1:1. A report comes only when
+ * the visible share crosses a threshold: while a card taller than the
+ * chat's view scrolls with both of its edges out of view, the share stays
+ * the same and the last report goes stale, and Fit put the diagram in a
+ * part the user had scrolled away from. Observing the card anew brings a
+ * report of the moment with the next frame. Without one in time (a frame
+ * the host doesn't paint), fn gets null: the whole card, as before.
+ */
+function withVisibleContainerArea(fn)
+{
+  if (containerSeenObserver == null)
+  {
+    fn(visibleContainerArea());
+    return;
+  }
+
+  containerSeenWaiting.push(fn);
+
+  if (containerSeenWaitTimer == null)
+  {
+    containerSeenAskedAt = performance.now();
+    containerSeenWaitTimer = setTimeout(function()
+    {
+      console.log('[fit] no report of the visible part in time, the whole card');
+      runContainerSeenWaiting(false);
+    }, CONTAINER_SEEN_WAIT_MS);
+
+    try
+    {
+      containerSeenObserver.unobserve(containerEl);
+      containerSeenObserver.observe(containerEl);
+    }
+    catch (e)
+    {
+      runContainerSeenWaiting(false);
+    }
+  }
+}
+
+// fresh: a report came after the request; otherwise the whole card
+function runContainerSeenWaiting(fresh)
+{
+  if (containerSeenWaitTimer != null)
+  {
+    clearTimeout(containerSeenWaitTimer);
+    containerSeenWaitTimer = null;
+  }
+
+  var waiting = containerSeenWaiting;
+  var area = (fresh) ? visibleContainerArea() : null;
+
+  containerSeenWaiting = [];
+
+  for (var i = 0; i < waiting.length; i++)
+  {
+    try
+    {
+      waiting[i](area);
+    }
+    catch (e)
+    {
+      console.log('[fit] ' + e.message);
+    }
+  }
+}
+
+/**
+ * The part of the container the user sees, { x, y, w, h } in px of its
+ * padding box (the camera's frame), for Fit and 1:1. Null when all of it
+ * shows, when there is no report for its current size, and when the part
+ * is too small to fit into: the whole container then.
+ */
+function visibleContainerArea()
+{
+  var seen = containerSeen;
+  var cw = containerEl.clientWidth;
+  var ch = containerEl.clientHeight;
+
+  if (seen == null || cw <= 0 || ch <= 0 ||
+      Math.abs(seen.w - containerEl.offsetWidth) > 1 ||
+      Math.abs(seen.h - containerEl.offsetHeight) > 1)
+  {
+    return null;
+  }
+
+  var top = Math.max(0, seen.top - containerEl.clientTop);
+  var bottom = Math.min(ch, seen.bottom - containerEl.clientTop);
+  var left = Math.max(0, seen.left - containerEl.clientLeft);
+  var right = Math.min(cw, seen.right - containerEl.clientLeft);
+
+  if ((top < 1 && bottom > ch - 1 && left < 1 && right > cw - 1) ||
+      bottom - top < Math.min(ch, VISIBLE_AREA_MIN) ||
+      right - left < Math.min(cw, VISIBLE_AREA_MIN))
+  {
+    return null;
+  }
+
+  return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
+/**
+ * Compute the (scale, tx, ty) that fits the whole diagram centered in
+ * the current container, or in the part of it given as area ({ x, y,
+ * w, h } in container px, from visibleContainerArea). Mirrors the math
+ * in streamFollowNewCells for the empty-recent-queue case.
+ */
+function computeFitWholeTransform(area)
 {
   if (streamGraph == null) return null;
   var bbox = computeWholeBBox(streamGraph.getModel());
@@ -5132,30 +10220,86 @@ function computeFitWholeTransform()
   var cw = containerEl.clientWidth;
   var ch = containerEl.clientHeight;
   if (cw <= 0 || ch <= 0) return null;
+  if (area == null) area = { x: 0, y: 0, w: cw, h: ch };
   var wholeW = Math.max(bbox.maxX - bbox.minX, 1);
   var wholeH = Math.max(bbox.maxY - bbox.minY, 1);
-  var availW = Math.max(cw - STREAM_VIEWPORT_PADDING * 2, 1);
-  var availH = Math.max(ch - STREAM_VIEWPORT_PADDING * 2 -
+  var availW = Math.max(area.w - STREAM_VIEWPORT_PADDING * 2, 1);
+  var availH = Math.max(area.h - STREAM_VIEWPORT_PADDING * 2 -
                         STREAM_BOTTOM_GUTTER, 1);
   var s = Math.min(availW / wholeW, availH / wholeH, 1);
   s = Math.max(s, STREAM_MIN_SCALE);
   var cx = (bbox.minX + bbox.maxX) / 2;
   var cy = (bbox.minY + bbox.maxY) / 2;
-  var tx = (cw / s) / 2 - cx;
-  var ty = (ch / s) / 2 - cy - (STREAM_BOTTOM_GUTTER / 2) / s;
+  var tx = (area.x + area.w / 2) / s - cx;
+  var ty = (area.y + area.h / 2) / s - cy - (STREAM_BOTTOM_GUTTER / 2) / s;
   return { s: s, tx: tx, ty: ty };
 }
 
 /**
- * True when the live camera already shows the fit-whole view (same
- * ~1 px / 0.3% tolerance as animateCameraTo's no-op check). A null fit
- * target (no graph, hidden container) counts as fitted. Lets the fit
- * button track the CAMERA rather than just the zoom toggle — a mouse
- * pan or an interrupted ease must flip it back to "Fit to view".
+ * The view a diagram settles at after drawing, a layout pass or Expand:
+ * fit-whole, except inline when fitting a tall diagram whole would
+ * shrink it below STREAM_READABLE_MIN_SCALE. Then the top of the diagram
+ * shows at that scale (never wider than the frame), centered, and the
+ * user drags down or presses Fit for the whole. A diagram limited by its
+ * width gains nothing from this and keeps fit-whole, and so does every
+ * diagram in fullscreen. The Fit button always fits whole.
  */
-function cameraAtFitWhole()
+function computeDefaultViewTransform()
 {
-  var t = computeFitWholeTransform();
+  var fit = computeFitWholeTransform();
+
+  if (fit == null || currentDisplayMode === 'fullscreen' ||
+      fit.s >= STREAM_READABLE_MIN_SCALE)
+  {
+    return fit;
+  }
+
+  var s = Math.min(fitToWidthScale(), STREAM_READABLE_MIN_SCALE);
+
+  if (s <= fit.s * 1.05)
+  {
+    return fit;
+  }
+
+  console.log('[inline-height] top view at scale ' + s.toFixed(2) +
+              ' (fit-whole ' + fit.s.toFixed(2) + ')');
+
+  return computeTopAnchoredTransform(s);
+}
+
+/**
+ * Eases the camera to computeDefaultViewTransform: like customFitView,
+ * but a tall diagram stays readable instead of shrinking to fit whole.
+ */
+function defaultFitView()
+{
+  if (streamGraph == null) return;
+  recentVertexQueue = [];
+  lastBatchSize = 0;
+  dblclickZoomedIn = false;
+  var t = computeDefaultViewTransform();
+
+  if (t != null)
+  {
+    animateCameraTo(t.s, t.tx, t.ty, 380);
+  }
+
+  updateZoomFitButtonUi();
+}
+
+/**
+ * True when the live camera already shows the fit-whole view (same
+ * ~1 px / 0.3% tolerance as animateCameraTo's no-op check), in the part
+ * of the container the user sees, as the Fit button places it. A null
+ * fit target (no graph, hidden container) counts as fitted. Lets the fit
+ * button track the CAMERA rather than just the zoom toggle — a mouse
+ * pan, an interrupted ease or a scroll of the chat must flip it back to
+ * "Fit to view". area: the part of the container the user sees, when the
+ * caller has it (withVisibleContainerArea); the last report otherwise.
+ */
+function cameraAtFitWhole(area)
+{
+  var t = computeFitWholeTransform((area !== undefined) ? area : visibleContainerArea());
   if (t == null) return true;
   var s = Math.max(viewTransform.scale, t.s);
   return Math.abs(viewTransform.scale - t.s) < 0.003 &&
@@ -5217,21 +10361,23 @@ function zoomInTargetScale()
 /**
  * Compute (s, tx, ty) that places the diagram at targetScale,
  * horizontally centered, with the top of the bbox anchored to the
- * top of the container (with STREAM_VIEWPORT_PADDING). Used by the
- * toolbar zoom-in button so tall diagrams reveal their top first
- * instead of jumping to the middle.
+ * top of the container (with STREAM_VIEWPORT_PADDING), or of the part
+ * of it given as area ({ x, y, w, h }, from visibleContainerArea).
+ * Used by the toolbar zoom-in button so tall diagrams reveal their top
+ * first instead of jumping to the middle.
  */
-function computeTopAnchoredTransform(targetScale)
+function computeTopAnchoredTransform(targetScale, area)
 {
   if (streamGraph == null) return null;
   var bbox = computeWholeBBox(streamGraph.getModel());
   if (bbox == null) return null;
   var cw = containerEl.clientWidth;
   if (cw <= 0) return null;
+  if (area == null) area = { x: 0, y: 0, w: cw };
   var s = Math.max(STREAM_MIN_SCALE, Math.min(4, targetScale));
   var midX = (bbox.minX + bbox.maxX) / 2;
-  var tx = (cw / s) / 2 - midX;
-  var ty = STREAM_VIEWPORT_PADDING / s - bbox.minY;
+  var tx = (area.x + area.w / 2) / s - midX;
+  var ty = (area.y + STREAM_VIEWPORT_PADDING) / s - bbox.minY;
   return { s: s, tx: tx, ty: ty };
 }
 
@@ -5335,6 +10481,9 @@ function applyLayoutChange(targetState)
   if (streamGraph == null) return;
   if (targetState === currentLayoutState) return;
 
+  // The chip follows what is shown: hidden until the new layout is checked
+  hideFixLayoutChip();
+
   if (targetState === 'none')
   {
     if (originalCellGeometries == null) return;
@@ -5390,7 +10539,7 @@ function applyLayoutChange(targetState)
       dblclickZoomedIn = false;
       updateZoomFitButtonUi();
       resizeContainerToFit();
-      var t = computeFitWholeTransform();
+      var t = computeDefaultViewTransform();
       if (t != null)
       {
         animateCameraTo(t.s, t.tx, t.ty, 360, easeInOutCubic);
@@ -5429,6 +10578,8 @@ function applyLayoutChange(targetState)
           // Revert UI state when ELK fails.
           currentLayoutState = prevState;
           updateLayoutButtonUi();
+          // Nothing changed: the chip shows the check of the old layout again
+          updateFixLayoutChip(safeLayoutCheck(streamGraph));
           return;
         }
         try
@@ -5449,7 +10600,7 @@ function applyLayoutChange(targetState)
         dblclickZoomedIn = false;
         updateZoomFitButtonUi();
         resizeContainerToFit();
-        var t = computeFitWholeTransform();
+        var t = computeDefaultViewTransform();
         if (t != null)
         {
           animateCameraTo(t.s, t.tx, t.ty, 360, easeInOutCubic);
@@ -5468,7 +10619,8 @@ function applyLayoutChange(targetState)
 // Sync the zoom/fit toolbar button's icon + title with the view state:
 // "Fit to view" whenever the user zoomed in (dblclickZoomedIn) OR the
 // camera sits anywhere off the fit-whole view (pan, interrupted ease);
-// "zoom in" (1:1) only when the diagram is actually fitted.
+// "Zoom in from the top" (1:1) only when the diagram is actually fitted:
+// not "Zoom in", which is the + button's and does something else.
 function updateZoomFitButtonUi()
 {
   var iconZoomIn = document.getElementById('zoom-fit-icon-zoomin');
@@ -5486,12 +10638,41 @@ function updateZoomFitButtonUi()
   {
     if (iconZoomIn) iconZoomIn.style.display = '';
     if (iconFit) iconFit.style.display = 'none';
-    btn.setAttribute('title', 'Zoom in');
-    btn.setAttribute('aria-label', 'Zoom in');
+    btn.setAttribute('title', 'Zoom in from the top');
+    btn.setAttribute('aria-label', 'Zoom in from the top');
   }
+
+  updateMoreBelowCue();
 }
 
-function customFitView()
+// Fades the bottom edge of the inline card while the diagram continues
+// below the visible area, as it does in the readable top view of a tall
+// diagram (computeDefaultViewTransform). Runs with updateZoomFitButtonUi,
+// i.e. when a camera ease lands and after every drag, pinch or zoom.
+function updateMoreBelowCue()
+{
+  if (containerEl == null) return;
+  var more = false;
+
+  if (streamGraph != null && currentDisplayMode !== 'fullscreen')
+  {
+    var bbox = computeWholeBBox(streamGraph.getModel());
+    var ch = containerEl.clientHeight;
+
+    if (bbox != null && ch > 0)
+    {
+      // Screen y of a model y: scale * (y + ty), see applyViewTransform.
+      var bottom = viewTransform.scale * (bbox.maxY + viewTransform.ty);
+      more = bottom > ch - STREAM_BOTTOM_GUTTER / 2;
+    }
+  }
+
+  containerEl.classList.toggle('more-below', more);
+}
+
+// area: the part of the container the user sees, from
+// withVisibleContainerArea; without it, asked for here
+function customFitView(area)
 {
   if (streamGraph == null) return;
   recentVertexQueue = [];
@@ -5501,10 +10682,26 @@ function customFitView()
   // zoom-out, or display-mode change).
   dblclickZoomedIn = false;
   updateZoomFitButtonUi();
+
+  if (area === undefined)
+  {
+    withVisibleContainerArea(fitViewInto);
+  }
+  else
+  {
+    fitViewInto(area);
+  }
+}
+
+function fitViewInto(area)
+{
+  if (streamGraph == null) return;
   // Animate to fit-whole via the affine-fixed-point rAF helper so the
   // path is a clean zoom (no CSS-decomposition curve). Bypasses
-  // streamFollowNewCells, which uses a CSS transition.
-  var t = computeFitWholeTransform();
+  // streamFollowNewCells, which uses a CSS transition. Fits into the
+  // part of the card the user sees, which is all of it unless the
+  // host's chat has scrolled some of it away.
+  var t = computeFitWholeTransform(area);
   if (t != null)
   {
     animateCameraTo(t.s, t.tx, t.ty, 380);
@@ -5529,6 +10726,7 @@ function showMermaidTextPreview(partialMermaid)
   mermaidPreviewEl.textContent = partialMermaid;
   containerEl.style.display = 'none';
   toolbarEl.style.display = 'none';
+  closeToolbarMenu();
   toolbarEl.classList.remove('shown');
   mermaidPreviewEl.scrollTop = mermaidPreviewEl.scrollHeight;
 
@@ -5578,12 +10776,16 @@ function handleMermaidPartial(partialMermaid)
   // parseText would produce the same XML and the merge would be a no-op.
   if (healed === lastMergedMermaidText) return;
 
+  // Starts loading the diagram's fonts; until they are there, the preview is
+  // measured in a fallback font and not reused for the final conversion
+  var fontsReady = mermaidFontsReady(healed);
   var xml;
+
   try
   {
-    // 'default' = light-dark() adaptive palette, correct in both light and
-    // dark hosts (see convertMermaidToXml for the rationale).
-    xml = mxMermaidToDrawio.parseText(healed, { theme: 'default' });
+    // Same config and defaults version as convertMermaidToXml
+    xml = mxMermaidToDrawio.parseText(healed, null,
+      { version: MERMAID_DEFAULTS_VERSION });
   }
   catch (e)
   {
@@ -5601,8 +10803,15 @@ function handleMermaidPartial(partialMermaid)
 
   // Pre-populate the convertMermaidToXml cache so finalize doesn't
   // re-parse this text. The finalize call passes the raw partial text
-  // (args.mermaid), which usually equals the last streamed partial.
-  rememberMermaidConversion(partialMermaid, xml);
+  // (args.mermaid), which usually equals the last streamed partial. The XML
+  // is the conversion of healed, without the text after the last newline, so
+  // it stands for partialMermaid only when that rest is blank. A conversion
+  // without cells is not kept, so the final one says there is nothing to draw.
+  if (/^\\s*$/.test(partialMermaid.substring(healed.length)) &&
+      mermaidXmlHasCells(xml))
+  {
+    rememberMermaidConversion(partialMermaid, xml, fontsReady);
+  }
 
   // Hand off to the same merge pipeline used by XML streaming.
   try
@@ -5706,7 +10915,7 @@ function handleMermaidPartial(partialMermaid)
       recentVertexQueue = [];
       lastBatchSize = 0;
       resizeContainerToFit();
-      var classDefFit = computeFitWholeTransform();
+      var classDefFit = computeDefaultViewTransform();
       if (classDefFit != null)
       {
         animateCameraTo(classDefFit.s, classDefFit.tx, classDefFit.ty, 600, easeInOutCubic);
@@ -5721,13 +10930,433 @@ function handleMermaidPartial(partialMermaid)
   }
 }
 
+// Where the draw.io XML starts in a tool argument, -1 when there is none. Text
+// a model writes before the diagram (a code fence, a sentence) is skipped from
+// here; the server's repair drops it from the result.
+function diagramXmlStart(text)
+{
+  var file = text.indexOf('<mxfile');
+  var model = text.indexOf('<mxGraphModel');
+
+  if (file === -1)
+  {
+    return model;
+  }
+
+  return (model === -1) ? file : Math.min(file, model);
+}
+
+// draw.io XML passed as mermaid: the server draws it as XML, so the Mermaid
+// paths leave it to the result.
+function isXmlInMermaid(text)
+{
+  return text.trim().charAt(0) === '<' || diagramXmlStart(text) !== -1;
+}
+
+// --- Descriptions for create_semantic_diagram ---
+//
+// The arguments are a description (type, nodes, edges), not XML or Mermaid.
+// With the engine in the HTML (DrawioSemantic, options.semanticJs of
+// buildHtml), the partial description is laid out as it streams in and
+// merged like streaming XML: the ids follow the description, so tables that
+// move morph to their new place and new ones pop in. The engine lays out the
+// whole diagram each time, as a Mermaid re-parse does, so runs are spaced by
+// at least twice the last run's time. The result renders the final diagram.
+
+// Whether the diagram shown came from a description: the model is then told
+// to change the description, not the XML (modelContextText), and how to keep
+// its layout (the result's layout, shownLayoutKey).
+var shownFromDescription = false;
+var shownLayoutKey = null;
+var semanticPending = null;
+var semanticTimer = null;
+var lastSemanticKey = null;
+var semanticRunMs = 0;
+// set by the result, which renders the diagram: no preview after it
+var semanticResultSeen = false;
+// How the preview has shown the page so far (rows and columns swapped or
+// not), kept by the next layout unless the other way round is clearly
+// better (KEEP_MARGIN in shared/grid-layout.js): the engine decides for each
+// partial on its own, and the lanes of a growing diagram turned up to five
+// times. Undefined until the first layout on one grid for the page.
+var semanticShownTurned = undefined;
+
+function isSemanticArgs(args)
+{
+  return args != null && args.xml == null && args.mermaid == null && args.nodes != null;
+}
+
+function handleSemanticPartial(args, now)
+{
+  if (typeof DrawioSemantic === 'undefined')
+  {
+    return;
+  }
+
+  semanticPending = args;
+
+  if (now)
+  {
+    if (semanticTimer != null)
+    {
+      clearTimeout(semanticTimer);
+      semanticTimer = null;
+    }
+
+    runSemanticPreview();
+  }
+  else if (semanticTimer == null)
+  {
+    semanticTimer = setTimeout(function()
+    {
+      semanticTimer = null;
+      runSemanticPreview();
+    }, Math.max(150, 2 * semanticRunMs));
+  }
+}
+
+// A node is written key by key and its cell (row, col) comes last. Until
+// then the description has a node without a cell, which the engine can't
+// put on one grid for the page: it falls back to a grid per group, and a
+// swimlane diagram flipped between lanes as columns and lanes as rows with
+// every node that streamed in. So the nodes at the end of the list that
+// have no cell yet wait for it, once an earlier node has one. Only in the
+// preview: the result is laid out as written.
+function semanticPreviewArgs(args)
+{
+  var nodes = args.nodes;
+
+  if (!Array.isArray(nodes))
+  {
+    return args;
+  }
+
+  var end = nodes.length;
+
+  while (end > 0 && !(nodes[end - 1] != null && typeof nodes[end - 1] === 'object' &&
+    nodes[end - 1].row != null && nodes[end - 1].col != null))
+  {
+    end--;
+  }
+
+  if (end === 0 || end === nodes.length)
+  {
+    return args;
+  }
+
+  var result = {};
+
+  for (var key in args)
+  {
+    result[key] = (key === 'nodes') ? nodes.slice(0, end) : args[key];
+  }
+
+  return result;
+}
+
+function runSemanticPreview()
+{
+  var args = semanticPending;
+  semanticPending = null;
+
+  if (args == null || semanticResultSeen || !isDocumentLaidOut() || typeof Graph === 'undefined' ||
+      typeof mxUtils === 'undefined')
+  {
+    return;
+  }
+
+  args = semanticPreviewArgs(args);
+
+  var key = null;
+
+  try
+  {
+    key = JSON.stringify(args);
+  }
+  catch (e)
+  {
+    return;
+  }
+
+  if (key === lastSemanticKey)
+  {
+    return;
+  }
+
+  lastSemanticKey = key;
+  var t0 = Date.now();
+
+  // as the server lays it out: row and col are cells of one grid for the
+  // page, and a description above the size rule, which the server will
+  // refuse, isn't drawn on (the model is sent to create_diagram). Partial:
+  // the schema lists the groups after the nodes, so a node that names a lane
+  // not there yet counts as in a lane, and a large swimlane diagram whose
+  // lanes come last is drawn on.
+  DrawioSemantic.semanticToXml(args, { hints: ${JSON.stringify(SEMANTIC_HINTS)}, sizeRule: true, partial: true,
+    keepTurned: semanticShownTurned }).then(function(r)
+  {
+    semanticRunMs = Date.now() - t0;
+
+    if (r.xml != null && !semanticResultSeen)
+    {
+      if (r.stats != null && r.stats.grid === 'page')
+      {
+        semanticShownTurned = r.stats.turned === true;
+      }
+
+      // icons by name come as paths of the draw.io site, as in the result
+      mergeSemanticXml(expandDiagramShorthand(absolutizeImageUrls(r.xml)).xml);
+    }
+  }).catch(function(_e)
+  {
+    // A description cut off mid-way can't always be laid out: the next
+    // partial or the result will be.
+  });
+}
+
+function mergeSemanticXml(xml)
+{
+  try
+  {
+    var xmlNode = mxUtils.parseXml(xml).documentElement;
+    // laid out whole each time, like a Mermaid re-parse: the camera follows
+    // the batch, not the last cell
+    streamMode = 'mermaid';
+
+    if (!streamingInitialized)
+    {
+      streamingInitialized = true;
+      lastFinalizedKey = null;
+      containerEl.innerHTML = "";
+      containerEl.classList.add("streaming");
+
+      var graphDiv = document.createElement("div");
+      graphDiv.style.width = "100%";
+      graphDiv.style.height = "100%";
+      graphDiv.style.overflow = "hidden";
+      containerEl.appendChild(graphDiv);
+
+      loadingEl.style.display = "none";
+      containerEl.style.display = "block";
+
+      streamGraph = new Graph(graphDiv);
+      streamGraph.setEnabled(false);
+      // No-op mxGraph's internal pan, as for streaming XML: the camera is
+      // the SVG's CSS transform.
+      streamGraph.panGraph = function() {};
+      streamGraph.setTooltips(false);
+      streamGraph.foldingEnabled = false;
+      streamPendingEdges = [];
+    }
+
+    if (streamGraph == null)
+    {
+      return;
+    }
+
+    var prevIds = getModelCellIds(streamGraph.getModel());
+    // every layout is the whole diagram: cells move to the parent it gives them
+    streamPendingEdges = streamMergeXmlDelta(streamGraph, streamPendingEdges, xmlNode, true);
+    var newIds = findNewCellIds(streamGraph.getModel(), prevIds);
+
+    // a table whose id was cut off in the previous partial ("boo" before
+    // "books") is gone in this one
+    removeOrphanCells(streamGraph, collectCellIdsFromXml(xmlNode));
+
+    var topNewIds = filterTopLevelCellIds(streamGraph, newIds);
+    trackRecentCells(filterVertexCellIds(streamGraph, topNewIds));
+
+    if (topNewIds.length > 0)
+    {
+      queueCellAnimation(streamGraph, topNewIds);
+    }
+
+    if (pendingAnimCellIds.length > 0 && animDebounceTimer == null)
+    {
+      queueCellAnimation(streamGraph, []);
+    }
+
+    streamFollowNewCells(streamGraph);
+  }
+  catch (e)
+  {
+    // Keep the last good graph on screen; the next run may succeed.
+  }
+}
+
+// --- Preview of a diagram the server converts (shared/convert) ---
+//
+// Mermaid flowcharts, ER and sequence diagrams (and the PlantUML and CSV
+// diagrams the server reads) are converted into draw.io cells on the server.
+// The viewer runs the same conversion (DrawioSemantic.convertSource, from the
+// engine script) on what has streamed in, so the preview is the diagram the
+// result will be, and merges it like the preview of a description. The other
+// types keep draw.io's own converters in the viewer.
+
+var CONVERT_FORMAT_NAMES = { mermaid: 'Mermaid', plantuml: 'PlantUML', csv: 'CSV' };
+var convertPending = null;
+var convertTimer = null;
+var convertRunMs = 0;
+var lastConvertKey = null;
+
+/**
+ * Whether the server converts this diagram, so the viewer previews it with
+ * the server's conversion (decided by the header).
+ */
+function convertsOnServer(format, text)
+{
+  if (typeof text !== 'string' || CONVERT_FORMATS.indexOf(format) < 0 ||
+      typeof DrawioSemantic === 'undefined' || typeof DrawioSemantic.serverConverts !== 'function')
+  {
+    return false;
+  }
+
+  try
+  {
+    return DrawioSemantic.serverConverts(format, text);
+  }
+  catch (e)
+  {
+    return false;
+  }
+}
+
+/**
+ * The text of a diagram still streaming in, without its last line, which
+ * may be cut off; the whole text once the input is complete.
+ */
+function convertPreviewText(text, complete)
+{
+  if (complete)
+  {
+    return text;
+  }
+
+  var end = text.lastIndexOf('\\n');
+
+  return (end > 0) ? text.substring(0, end) : null;
+}
+
+function handleConvertPartial(format, text, complete)
+{
+  convertPending = { format: format, text: text, complete: complete };
+
+  if (complete)
+  {
+    if (convertTimer != null)
+    {
+      clearTimeout(convertTimer);
+      convertTimer = null;
+    }
+
+    runConvertPreview();
+  }
+  else if (convertTimer == null)
+  {
+    convertTimer = setTimeout(function()
+    {
+      convertTimer = null;
+      runConvertPreview();
+    }, Math.max(150, 2 * convertRunMs));
+  }
+}
+
+function runConvertPreview()
+{
+  var p = convertPending;
+  convertPending = null;
+
+  if (p == null || semanticResultSeen || !isDocumentLaidOut() || typeof Graph === 'undefined' ||
+      typeof mxUtils === 'undefined')
+  {
+    return;
+  }
+
+  var text = convertPreviewText(p.format === 'csv' ? trimCsv(p.text) : p.text, p.complete);
+
+  if (text == null)
+  {
+    return;
+  }
+
+  var key = p.format + '|' + (p.complete ? 'c' : 'p') + '|' + text;
+
+  if (key === lastConvertKey)
+  {
+    return;
+  }
+
+  lastConvertKey = key;
+  var t0 = Date.now();
+
+  // partial: what is still open at the end of the text (a subgraph, a
+  // block) is closed there
+  DrawioSemantic.convertSource(p.format, text, { partial: !p.complete }).then(function(r)
+  {
+    convertRunMs = Date.now() - t0;
+
+    if (r.xml != null && !semanticResultSeen)
+    {
+      showConvertedSource(p.format);
+      mermaidPreviewEl.style.display = 'none';
+      mergeSemanticXml(expandDiagramShorthand(absolutizeImageUrls(r.xml)).xml);
+    }
+  }).catch(function(_e)
+  {
+    // A text cut off mid-way can't always be converted: the next partial
+    // or the result will be. The result reports a syntax error.
+  });
+}
+
+// The diagram shown is the server's conversion of a source: the model is
+// told so (modelContextText), and "Open in draw.io" opens the cells, which
+// are the diagram (no source is wrapped in).
+function showConvertedSource(format)
+{
+  currentMermaidText = null;
+  currentPlantUmlText = null;
+  currentSourceFormat = CONVERT_FORMAT_NAMES[format] || null;
+}
+
 app.ontoolinputpartial = function(params)
 {
+  if (params && isSemanticArgs(params.arguments))
+  {
+    shownFromDescription = true;
+    handleSemanticPartial(params.arguments, false);
+
+    return;
+  }
+
+  // PlantUML and CSV the server converts are previewed with its conversion;
+  // the others are drawn once they are complete (renderSourceDiagram). An
+  // empty one beside XML or Mermaid is a parameter the call doesn't use.
+  var partialSource = params ? sourceArgument(params.arguments) : null;
+
+  if (partialSource != null)
+  {
+    if (convertsOnServer(partialSource.format, partialSource.text))
+    {
+      handleConvertPartial(partialSource.format, partialSource.text, false);
+    }
+
+    return;
+  }
+
   // Mermaid streaming
   var partialMermaid = params.arguments && params.arguments.mermaid;
 
-  if (partialMermaid != null && typeof partialMermaid === 'string')
+  if (partialMermaid != null && typeof partialMermaid === 'string' &&
+      !isXmlInMermaid(partialMermaid) && !isPlantUmlText(partialMermaid))
   {
+    // a flowchart, ER or sequence diagram: the server's conversion
+    if (convertsOnServer('mermaid', partialMermaid))
+    {
+      handleConvertPartial('mermaid', partialMermaid, false);
+
+      return;
+    }
+
     handleMermaidPartial(partialMermaid);
 
     // Once any sibling key (e.g. postLayout) appears
@@ -5756,7 +11385,8 @@ app.ontoolinputpartial = function(params)
       {
         mermaidEarlyFinalizeFired = true;
         // Mermaid path: direction comes from the flowchart code, not args.direction.
-        var earlyPostLayout = resolvePostLayout(args.postLayout, args.direction, partialMermaid);
+        var earlyPostLayout = resolvePostLayout(normalizeOptionValue('postLayout', args.postLayout),
+          normalizeOptionValue('direction', args.direction), partialMermaid);
         var earlyOpts = {
           skipIntroAnim: true,
           fadeIn: true,
@@ -5789,6 +11419,13 @@ app.ontoolinputpartial = function(params)
     return;
   }
 
+  var partialStart = diagramXmlStart(partialXml);
+
+  if (partialStart > 0)
+  {
+    partialXml = partialXml.substring(partialStart);
+  }
+
   var healedXml = healPartialXml(partialXml);
 
   if (healedXml == null)
@@ -5796,7 +11433,7 @@ app.ontoolinputpartial = function(params)
     return;
   }
 
-  healedXml = absolutizeImageUrls(healedXml);
+  healedXml = absolutizeImageUrls(expandIcons(expandDiagramShorthand(healedXml, { partial: true }).xml));
 
   // Update loading text during streaming
   if (loadingEl.style.display !== 'none')
@@ -5903,16 +11540,63 @@ app.ontoolinput = function(params)
   var args = (params && params.arguments) || {};
   var mermaidText = args.mermaid;
 
+  // A whole description: the preview shows all of it until the result,
+  // which went through the server's passes, renders the diagram.
+  shownFromDescription = isSemanticArgs(args);
+  shownLayoutKey = null;
+
+  if (shownFromDescription)
+  {
+    handleSemanticPartial(args, true);
+
+    return;
+  }
+
+  // PlantUML and CSV: converted as the server converts them, or here with
+  // draw.io's converters, as the result will be (the server only removes
+  // blank lines before a CSV's configuration lines)
+  var source = sourceArgument(args);
+
+  if (source != null)
+  {
+    if (convertsOnServer(source.format, source.text))
+    {
+      handleConvertPartial(source.format, source.text, true);
+    }
+    else
+    {
+      renderSourceDiagram(source.format, source.text, { skipIntroAnim: true, fadeIn: true });
+    }
+
+    return;
+  }
+
   // For Mermaid, direction is derived from the flowchart code; for XML, from
   // the optional direction field. resolvePostLayout maps elk to vertical or
   // horizontalFlow accordingly and passes other algorithms through.
-  var postLayout = resolvePostLayout(args.postLayout, args.direction,
+  var postLayout = resolvePostLayout(normalizeOptionValue('postLayout', args.postLayout),
+    normalizeOptionValue('direction', args.direction),
     (typeof mermaidText === 'string') ? mermaidText : null);
 
   var layoutOpts = { skipIntroAnim: true, fadeIn: true, postLayout: postLayout };
 
   if (mermaidText != null && typeof mermaidText === 'string')
   {
+    // draw.io XML or PlantUML passed as mermaid is drawn as what it is by
+    // the server: the result renders it.
+    if (isXmlInMermaid(mermaidText) || isPlantUmlText(mermaidText))
+    {
+      return;
+    }
+
+    // converted as the server converts it: the result renders it
+    if (convertsOnServer('mermaid', mermaidText))
+    {
+      handleConvertPartial('mermaid', mermaidText, true);
+
+      return;
+    }
+
     mermaidPreviewEl.style.display = 'none';
     var mermaidOpts = Object.assign({}, layoutOpts, {
       replaceMode: true,
@@ -5939,6 +11623,17 @@ app.ontoolinput = function(params)
     return;
   }
 
+  // No draw.io XML in it (Mermaid passed as xml, which the server draws as
+  // Mermaid, or nothing usable, which it reports): the result decides.
+  var xmlStart = diagramXmlStart(xml);
+
+  if (xmlStart === -1)
+  {
+    return;
+  }
+
+  xml = xml.substring(xmlStart);
+
   if (typeof GraphViewer === 'undefined')
   {
     return;
@@ -5946,10 +11641,14 @@ app.ontoolinput = function(params)
 
   // Plain-XML diagram: ensure no stale Mermaid source wraps the export.
   currentMermaidText = null;
+  currentSourceFormat = null;
+  currentPlantUmlText = null;
 
   try
   {
-    finalizeStreamingView(xml, layoutOpts);
+    // Table rows and roles first, then icons by name, in the server's order
+    // (finalizeStreamingView expands the shorthand again, which changes nothing).
+    finalizeStreamingView(expandIcons(expandDiagramShorthand(xml).xml), layoutOpts);
   }
   catch (e)
   {
@@ -5959,6 +11658,23 @@ app.ontoolinput = function(params)
 
 app.ontoolresult = function(result)
 {
+  // No description or conversion preview after this: the result is the diagram.
+  semanticResultSeen = true;
+  semanticPending = null;
+  convertPending = null;
+
+  if (semanticTimer != null)
+  {
+    clearTimeout(semanticTimer);
+    semanticTimer = null;
+  }
+
+  if (convertTimer != null)
+  {
+    clearTimeout(convertTimer);
+    convertTimer = null;
+  }
+
   // Cancel pending ontoolinput render — tool result is authoritative
   if (pendingToolInputTimer != null)
   {
@@ -5972,7 +11688,18 @@ app.ontoolresult = function(result)
   {
     endStreaming();
     var errorMsg = (textBlock && textBlock.text) ? textBlock.text : "Unknown error";
-    showError("Tool error: " + errorMsg);
+
+    // create_semantic_diagram's size rule: the model draws the diagram with
+    // create_diagram next, so the user sees a note here, not an error
+    if (errorMsg.indexOf(${JSON.stringify(SEMANTIC_TOO_LARGE_NEXT)}) >= 0)
+    {
+      showNotice("This diagram is too large to lay out from a description, so it is drawn shape by shape instead.");
+    }
+    else
+    {
+      showError("Tool error: " + errorMsg);
+    }
+
     return;
   }
 
@@ -5985,12 +11712,27 @@ app.ontoolresult = function(result)
     var postLayout = null;
     var direction = null;
     var routing = null;
+    // PlantUML or CSV, converted here ('plantuml' or 'csv')
+    var sourceFormat = null;
+    var sourceText = null;
+    // Mermaid, PlantUML or CSV the server converted into the cells of xml
+    var convertedFrom = null;
 
     try
     {
       var parsed = JSON.parse(textBlock.text);
 
-      if (parsed && typeof parsed.mermaid === 'string')
+      if (parsed && typeof parsed.plantuml === 'string')
+      {
+        sourceFormat = 'plantuml';
+        sourceText = parsed.plantuml;
+      }
+      else if (parsed && typeof parsed.csv === 'string')
+      {
+        sourceFormat = 'csv';
+        sourceText = parsed.csv;
+      }
+      else if (parsed && typeof parsed.mermaid === 'string')
       {
         mermaidText = parsed.mermaid;
         postLayout = parsed.postLayout || null;
@@ -6001,6 +11743,19 @@ app.ontoolresult = function(result)
         postLayout = parsed.postLayout || null;
         direction = parsed.direction || null;
         routing = parsed.routing || null;
+
+        if (typeof parsed.converted === 'string' && CONVERT_FORMAT_NAMES[parsed.converted] != null)
+        {
+          convertedFrom = parsed.converted;
+        }
+
+        // create_semantic_diagram says so in its result, for a host that
+        // hands over the result without the input before it
+        if (parsed.described === true)
+        {
+          shownFromDescription = true;
+          shownLayoutKey = (typeof parsed.layout === 'string') ? parsed.layout : null;
+        }
       }
     }
     catch (e)
@@ -6013,9 +11768,22 @@ app.ontoolresult = function(result)
     // routing is "libavoid" (obstacle-avoiding edge routing) or null — XML only.
     routing = (routing === 'libavoid') ? 'libavoid' : null;
 
-    var layoutOpts = { skipIntroAnim: true, fadeIn: true, postLayout: postLayout, routing: routing };
+    // described: the result follows the preview of a description, whose cells
+    // it moves into the parents of the final layout
+    // converted: the result follows the preview of the same conversion,
+    // whose cells it moves into place like a description's
+    var layoutOpts = { skipIntroAnim: true, fadeIn: true, postLayout: postLayout, routing: routing,
+      autoRoute: mermaidText == null, described: (shownFromDescription || convertedFrom != null) && mermaidText == null };
 
-    if (mermaidText != null)
+    // The result is drawn from here: a conversion of the tool input still
+    // running is dropped (renderSourceDiagram's own shares its conversion)
+    sourceRender = null;
+
+    if (sourceText != null)
+    {
+      renderSourceDiagram(sourceFormat, sourceText, layoutOpts);
+    }
+    else if (mermaidText != null)
     {
       mermaidPreviewEl.style.display = 'none';
       var mermaidOpts = Object.assign({}, layoutOpts, {
@@ -6039,10 +11807,21 @@ app.ontoolresult = function(result)
       var normalizedXml = normalizeDiagramXml(rawXml);
 
       // Plain-XML diagram: ensure no stale Mermaid source wraps the export.
+      // A converted one is told apart for the model (modelContextText).
       currentMermaidText = null;
+      currentSourceFormat = null;
+      currentPlantUmlText = null;
+
+      if (convertedFrom != null)
+      {
+        mermaidPreviewEl.style.display = 'none';
+        showConvertedSource(convertedFrom);
+      }
 
       if (normalizedXml)
       {
+        normalizedXml = normalizedXml.substring(diagramXmlStart(normalizedXml));
+
         // waitForGraphViewer ensures Graph/mxUtils/mxCodec are loaded
         // before the cold-start init path runs.
         waitForGraphViewer()
@@ -6065,8 +11844,9 @@ app.ontoolresult = function(result)
     // Some hosts (observed on Claude iOS) deliver tool results whose
     // content array has no type:"text" block. If streaming already
     // produced a valid render, the diagram on screen is correct —
-    // suppress the error rather than clobbering it with an overlay.
-    if (streamingInitialized && currentXml != null)
+    // suppress the error rather than clobbering it with an overlay. The
+    // same for a PlantUML or CSV conversion of the tool input still running.
+    if ((streamingInitialized && currentXml != null) || sourceRender != null)
     {
       return;
     }
@@ -6083,29 +11863,754 @@ openDrawioBtn.addEventListener("click", function()
 {
   if (drawioEditUrl)
   {
-    app.openLink({ url: drawioEditUrl });
+    openUrl(drawioEditUrl);
   }
 });
 
-copyXmlBtn.addEventListener("click", function()
+// --- Copy and Export of the marked cells ---
+
+// The cells Copy and Export take while cells are marked (ids), in the
+// order they are drawn, or null while nothing is marked: each marked cell
+// with its contents (a container or lane brings what is inside it), and
+// nothing else, so a line comes only when it is marked, even when both its
+// ends are. A marked line to a shape that isn't taken keeps that end where
+// it is drawn. A shape marked inside a container that isn't comes without
+// it, where it is drawn.
+function selectionExportCells(graph, ids)
 {
-  if (!currentXml) return;
+  var model = graph.getModel();
+  var inside = Object.create(null);
+  var cells = [];
+
+  function take(cell)
+  {
+    inside[cell.getId()] = true;
+
+    for (var i = 0; i < model.getChildCount(cell); i++)
+    {
+      take(model.getChildAt(cell, i));
+    }
+  }
+
+  for (var i = 0; i < ids.length; i++)
+  {
+    var cell = model.getCell(ids[i]);
+
+    if (cell != null && !inside[cell.getId()])
+    {
+      cells.push(cell);
+    }
+
+    if (cell != null)
+    {
+      take(cell);
+    }
+  }
+
+  if (cells.length == 0)
+  {
+    return null;
+  }
+
+  return mxUtils.sortCells(model.getTopmostCells(cells), true);
+}
+
+// The taken cells (cells, from selectionExportCells) as a diagram of their
+// own, with the page settings of the shown one (pageXml): copies of the cells
+// as draw.io copies them (Graph.encodeCells), at the place they are drawn, on
+// one layer, but with the ids they have in the diagram, so the model and
+// the user can tell them apart. A line whose end isn't taken keeps that end
+// where it is drawn.
+function selectionDiagramXml(graph, cells, pageXml)
+{
+  var model = graph.getModel();
+  var view = graph.view;
+  var mapping = {};
+  var clones = graph.cloneCells(cells, true, mapping, false);
+  var top = new mxDictionary();
+
+  for (var i = 0; i < cells.length; i++)
+  {
+    top.put(cells[i], true);
+  }
+
+  // cloneCells sets the loose ends of the lines it was given; this does so
+  // for the lines inside a taken container (in its coordinates)
+  function looseEnds(cell, clone)
+  {
+    var state = view.getState(cell);
+    var pstate = view.getState(model.getParent(cell));
+    var geo = clone.getGeometry();
+    var pts = (state != null) ? state.absolutePoints : null;
+
+    if (geo == null || pstate == null || pts == null || pts.length == 0)
+    {
+      return;
+    }
+
+    [true, false].forEach(function(source)
+    {
+      var pt = pts[source ? 0 : pts.length - 1];
+
+      if (model.getTerminal(cell, source) != null && clone.getTerminal(source) == null && pt != null)
+      {
+        geo.setTerminalPoint(new mxPoint(
+          Math.round(pt.x / view.scale - view.translate.x - pstate.origin.x),
+          Math.round(pt.y / view.scale - view.translate.y - pstate.origin.y)), source);
+      }
+    });
+  }
+
+  function keepIds(cell)
+  {
+    var clone = mapping[mxObjectIdentity.get(cell)];
+
+    if (clone == null)
+    {
+      return;
+    }
+
+    clone.setId(cell.getId());
+
+    if (model.isEdge(cell) && !top.get(cell))
+    {
+      looseEnds(cell, clone);
+    }
+
+    for (var i = 0; i < model.getChildCount(cell); i++)
+    {
+      keepIds(model.getChildAt(cell, i));
+    }
+  }
+
+  var target = new mxGraphModel();
+  var layer = target.getChildAt(target.getRoot(), 0);
+
+  for (var i = 0; i < cells.length; i++)
+  {
+    if (clones[i] == null)
+    {
+      continue;
+    }
+
+    keepIds(cells[i]);
+
+    // A label or shape placed relative to a line or shape that isn't taken
+    // goes where it is drawn
+    var state = view.getState(cells[i]);
+    var geo = clones[i].getGeometry();
+
+    if (state != null && geo != null && geo.relative && !model.isEdge(cells[i]))
+    {
+      geo.offset = null;
+      geo.relative = false;
+      geo.x = state.x / view.scale - view.translate.x;
+      geo.y = state.y / view.scale - view.translate.y;
+
+      if (typeof graph.updateInheritedLabelValues === 'function')
+      {
+        clones[i].setStyle(graph.updateInheritedLabelValues(cells[i], clones[i].getStyle()));
+      }
+    }
+
+    target.add(layer, clones[i]);
+  }
+
+  var node = new mxCodec().encode(target);
+
+  copyModelAttributes(pageXml, node);
+
+  return mxUtils.getXml(node);
+}
+
+// What Copy and Export take: while cells are marked, those cells
+// (selectionExportCells) as a diagram of their own named selection; else
+// the whole diagram as the viewer shows it (currentXml, so a Mermaid diagram
+// keeps its source), named diagram. Null when there is nothing to take, or
+// when the marked cells can't be taken: then nothing is copied or saved,
+// rather than the whole diagram while the button says the selection.
+function exportSubject()
+{
+  if (!currentXml)
+  {
+    return null;
+  }
+
+  if (streamGraph == null || selectedCellIds.length == 0)
+  {
+    return { cells: null, xml: currentXml, name: 'diagram' };
+  }
+
+  try
+  {
+    var cells = selectionExportCells(streamGraph, selectedCellIds);
+
+    if (cells == null)
+    {
+      return { cells: null, xml: currentXml, name: 'diagram' };
+    }
+
+    return { cells: cells, xml: selectionDiagramXml(streamGraph, cells, currentXml), name: 'selection' };
+  }
+  catch (e)
+  {
+    console.log('[export] the selection could not be taken', e && e.message);
+
+    return null;
+  }
+}
+
+// The tooltips, accessible names and color of Copy and Export follow the
+// selection (exportButtonTitles): they say whether the whole diagram goes or
+// only the marked cells. Run whenever the selection changes.
+function updateExportButtons()
+{
+  var count = selectedCellIds.length;
+  var titles = exportButtonTitles(count);
+
+  for (var id in titles)
+  {
+    var btn = document.getElementById(id);
+
+    if (btn != null)
+    {
+      btn.setAttribute('title', titles[id].title);
+      btn.setAttribute('aria-label', titles[id].label);
+    }
+  }
+
+  ['copy-split', 'export-split'].forEach(function(id)
+  {
+    var split = document.getElementById(id);
+
+    if (split != null)
+    {
+      split.classList.toggle('for-selection', count > 0);
+    }
+  });
+
+  // An open menu lists the entries of when it was opened
+  if (openMenuBtn != null)
+  {
+    closeToolbarMenu();
+  }
+}
+
+// The Copy button, and the default entry of its menu: the diagram's XML, or
+// the marked cells' (exportSubject)
+function copyXml()
+{
+  var subject = exportSubject();
+
+  if (subject == null) return;
 
   var ta = document.createElement("textarea");
-  ta.value = currentXml;
+  ta.value = subject.xml;
   ta.style.position = "fixed";
   ta.style.left = "-9999px";
   document.body.appendChild(ta);
   ta.select();
   document.execCommand("copy");
   document.body.removeChild(ta);
+  showCopied();
+}
+
+copyXmlBtn.addEventListener("click", copyXml);
+
+function showCopied()
+{
   var label = document.getElementById('copy-xml-label');
   if (label != null)
   {
     label.textContent = 'Copied!';
     setTimeout(function() { label.textContent = 'Copy'; }, 2000);
   }
+}
+
+// The sandbox can't download by itself (no allow-downloads), so the host
+// saves the file, usually after asking the user. Shown only by hosts that
+// declare downloadFile (see app.connect below).
+function saveFile(request)
+{
+  app.downloadFile(request).then(function(result)
+  {
+    console.log('[export] result', JSON.stringify(result));
+  }, function(e)
+  {
+    console.log('[export] failed', e && e.message);
+  });
+}
+
+// The Export button, and the default entry of its menu: the diagram, or
+// the marked cells (exportSubject)
+function exportDrawio()
+{
+  var subject = exportSubject();
+
+  if (subject == null) return;
+
+  saveFile(drawioFileRequest(subject.xml, subject.name));
+}
+
+exportBtn.addEventListener("click", exportDrawio);
+
+// --- Image export (Export and Copy menus) ---
+
+// The exports run draw.io's own code from the viewer bundle (Graph.getSvg,
+// Editor.exportToCanvas). The Editor lends only its export methods: its
+// constructor would change the shown graph (chromeless, math rendering).
+var EXPORT_BORDER = 10;
+var PNG_EXPORT_SCALE = 2;
+var EXPORT_FETCH_ORIGIN = 'https://viewer.diagrams.net/';
+
+function exportEditor(graph)
+{
+  var editor = Object.create(Editor.prototype);
+  editor.graph = graph;
+
+  // draw.io fetches what it doesn't count as CORS-enabled through its proxy,
+  // which the sandbox can't use; viewer.diagrams.net allows any origin
+  editor.isCorsEnabledForUrl = function(url)
+  {
+    return url.substring(0, EXPORT_FETCH_ORIGIN.length) == EXPORT_FETCH_ORIGIN ||
+      Editor.prototype.isCorsEnabledForUrl.apply(this, arguments);
+  };
+
+  return editor;
+}
+
+// The entries of a lookup that draw.io has its own copy of (mapping), and
+// the others.
+function splitExportLookup(lookup, mapping)
+{
+  var own = Object.create(null);
+  var linked = Object.create(null);
+
+  for (var key in lookup)
+  {
+    if (mapping[lookup[key].url] != null)
+    {
+      own[key] = lookup[key];
+    }
+    else
+    {
+      linked[key] = lookup[key];
+    }
+  }
+
+  return { own: own, linked: linked };
+}
+
+// Images are embedded from where the viewer loads them. draw.io's own
+// converter would send every image not on the page's origin (the sandbox's)
+// through its proxy, which the sandbox can't reach, and leave the proxy URL
+// in the SVG.
+function exportImageConverter()
+{
+  var converter = new mxUrlConverter();
+  converter.baseUrl = window.DRAWIO_BASE_URL + '/';
+  converter.baseDomain = window.DRAWIO_BASE_URL;
+
+  return converter;
+}
+
+function browserExportFeatures()
+{
+  var policy = document.permissionsPolicy || document.featurePolicy;
+
+  return {
+    canvasExport: typeof Editor !== 'undefined' && Editor.useCanvasForExport === true &&
+      typeof Editor.prototype.exportToCanvas === 'function',
+    clipboardItems: navigator.clipboard != null && typeof navigator.clipboard.write === 'function' &&
+      typeof ClipboardItem !== 'undefined' &&
+      (policy == null || typeof policy.allowsFeature !== 'function' || policy.allowsFeature('clipboard-write'))
+  };
+}
+
+// A PNG looks like the diagram in the viewer: dark when the viewer is dark.
+function viewerTheme()
+{
+  return (window.matchMedia != null && window.matchMedia('(prefers-color-scheme: dark)').matches) ?
+    'dark' : 'light';
+}
+
+// A diagram whose colors don't adapt (adaptiveColors="none", such as a dark
+// or blueprint theme on its own page color) is exported in its light colors,
+// as draw.io does; else in the given theme.
+function exportTheme(page, theme)
+{
+  return (page.adaptiveColors == 'none') ? 'light' : theme;
+}
+
+// The page of the SVG: the diagram's page color, else white for a diagram
+// whose colors don't adapt, so its dark text stays readable on a dark page,
+// else none, so the SVG takes the page it is shown on.
+function svgExportBackground(page)
+{
+  return (page.background == null && page.adaptiveColors == 'none') ? '#ffffff' : page.background;
+}
+
+// With cells (selectionExportCells), the images show only those cells, with
+// their contents, cropped to them: draw.io's export (Graph.getSvg) crops to
+// the bounds of the graph's selection when it is given cells, so it draws a
+// stand-in of the graph whose selection is those cells, and the viewer's
+// own selection model is left alone. Without cells, the graph itself and
+// the whole diagram.
+function exportGraphFor(graph, cells)
+{
+  if (cells == null)
+  {
+    return graph;
+  }
+
+  var stand = Object.create(graph);
+
+  stand.getSelectionCells = function()
+  {
+    return cells.slice();
+  };
+
+  return stand;
+}
+
+// The page settings (page, see diagramPage) are passed in: the viewer's
+// graph has none of them. With cells, only those (exportGraphFor).
+function exportPngCanvas(graph, page, callback, error, cells)
+{
+  whenFontsReady(function()
+  {
+    var source = exportGraphFor(graph, cells);
+
+    exportEditor(source).exportToCanvas(callback, null, null, page.background, error, null, true,
+      PNG_EXPORT_SCALE, false, page.shadow, exportImageConverter(), source, EXPORT_BORDER,
+      null, false, exportTheme(page, viewerTheme()), (cells != null) ? null : 'diagram', cells);
+  }, 2000);
+}
+
+// The PNG carries the .drawio file in a tEXt chunk, as draw.io writes it.
+function exportPng(graph, page, xml, callback, error, cells)
+{
+  exportPngCanvas(graph, page, function(canvas)
+  {
+    try
+    {
+      callback(Editor.writeGraphModelToPng(canvas.toDataURL('image/png'), 'tEXt', 'mxfile',
+        encodeURIComponent(drawioFileText(xml))));
+    }
+    catch (e)
+    {
+      error(e);
+    }
+  }, error, cells);
+}
+
+// The SVG carries the .drawio file in its content attribute and, unless its
+// colors don't adapt, follows the light or dark mode of wherever it is
+// shown, as draw.io's SVG export does. What draw.io has its own copy of is
+// embedded, the rest is linked as the viewer links it. With cells, only
+// those (exportGraphFor).
+function exportSvg(graph, page, xml, callback, error, cells)
+{
+  try
+  {
+    graph = exportGraphFor(graph, cells);
+
+    var editor = exportEditor(graph);
+    var svgRoot = graph.getSvg(svgExportBackground(page), 1, EXPORT_BORDER, null, null, true,
+      null, null, null, page.shadow, null, exportTheme(page, 'auto'), (cells != null) ? null : 'diagram', cells);
+
+    if (page.shadow)
+    {
+      graph.addSvgShadow(svgRoot, null, null, false);
+    }
+
+    svgRoot.setAttribute('content', drawioFileText(xml));
+
+    var refs = splitExportLookup(Graph.customFontElements, Graph.fontMapping);
+    var links = graph.getExtFontCss(refs.linked);
+
+    editor.embedExtFonts(function(css)
+    {
+      try
+      {
+        if (css != null)
+        {
+          editor.addFontCss(svgRoot, css);
+        }
+
+        if (links.length > 0)
+        {
+          editor.addFontCss(svgRoot, links);
+        }
+
+        editor.convertImages(svgRoot, function(svgRoot)
+        {
+          callback(Graph.xmlDeclaration + '\\n' + Graph.svgDoctype + '\\n' + mxUtils.getXml(svgRoot));
+        }, null, exportImageConverter());
+      }
+      catch (e)
+      {
+        error(e);
+      }
+    }, refs.own);
+  }
+  catch (e)
+  {
+    error(e);
+  }
+}
+
+// The Export menu's PNG and SVG: of the diagram, or of the marked cells
+// (exportSubject)
+function exportImageFile(format)
+{
+  var subject = (streamGraph != null) ? exportSubject() : null;
+
+  if (subject == null) return;
+
+  var save = function(data)
+  {
+    saveFile(imageFileRequest(format, data, subject.name));
+  };
+
+  var fail = function(e)
+  {
+    console.log('[export] ' + format + ' failed', e && e.message);
+  };
+
+  if (format === 'png')
+  {
+    exportPng(streamGraph, currentPage, subject.xml, save, fail, subject.cells);
+  }
+  else
+  {
+    exportSvg(streamGraph, currentPage, subject.xml, save, fail, subject.cells);
+  }
+}
+
+// Runs in the click on the menu entry: the clipboard needs that user
+// gesture, so the PNG is handed over as a promise while it renders. Of the
+// diagram, or of the marked cells (exportSubject).
+function copyPng()
+{
+  var subject = (streamGraph != null) ? exportSubject() : null;
+
+  if (subject == null) return;
+
+  var graph = streamGraph;
+  var page = currentPage;
+  var png = new Promise(function(resolve, reject)
+  {
+    exportPngCanvas(graph, page, function(canvas)
+    {
+      canvas.toBlob(function(blob)
+      {
+        if (blob != null)
+        {
+          resolve(blob);
+        }
+        else
+        {
+          reject(new Error('Empty PNG'));
+        }
+      }, 'image/png');
+    }, reject, subject.cells);
+  });
+
+  navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]).then(function()
+  {
+    showCopied();
+  }, function(e)
+  {
+    console.log('[copy-png] failed', e && e.message);
+  });
+}
+
+// Runs in the click on the menu entry, as copyPng. The SVG is the one
+// Export as SVG saves: it carries the .drawio file and follows light or dark
+// mode wherever it is pasted. Of the diagram, or of the marked cells
+// (exportSubject).
+function copySvg()
+{
+  var subject = (streamGraph != null) ? exportSubject() : null;
+
+  if (subject == null) return;
+
+  var svgType = typeof ClipboardItem.supports === 'function' && ClipboardItem.supports('image/svg+xml');
+  var svg = new Promise(function(resolve, reject)
+  {
+    exportSvg(streamGraph, currentPage, subject.xml, function(markup)
+    {
+      resolve(svgClipboardTexts(markup, Editor.createSvgDataUri(markup), svgType));
+    }, reject, subject.cells);
+  });
+  var data = {};
+
+  ['text/html', 'text/plain'].concat(svgType ? ['image/svg+xml'] : []).forEach(function(type)
+  {
+    data[type] = svg.then(function(texts)
+    {
+      return new Blob([texts[type]], { type: type });
+    });
+  });
+
+  navigator.clipboard.write([new ClipboardItem(data)]).then(function()
+  {
+    showCopied();
+  }, function(e)
+  {
+    console.log('[copy-svg] failed', e && e.message);
+  });
+}
+
+var openMenuBtn = null;
+
+// What each menu entry (toolbarMenuEntries) runs
+var MENU_ACTIONS = {
+  export: {
+    drawio: exportDrawio,
+    png: function() { exportImageFile('png'); },
+    svg: function() { exportImageFile('svg'); }
+  },
+  copy: {
+    xml: copyXml,
+    png: copyPng,
+    svg: copySvg
+  }
+};
+
+function menuEntries()
+{
+  return toolbarMenuEntries(toolbarMenuFormats(app.getHostCapabilities(), browserExportFeatures()),
+    selectedCellIds.length > 0);
+}
+
+// Shows each arrow only when its menu has entries. Run on connect and when
+// the toolbar appears, since the canvas check of the viewer bundle finishes
+// after it loads.
+function updateToolbarMenus()
+{
+  var entries = menuEntries();
+  var arrows = [[copyMenuBtn, entries.copy], [exportMenuBtn, entries.export]];
+
+  for (var i = 0; i < arrows.length; i++)
+  {
+    var shown = arrows[i][1].length > 0;
+    arrows[i][0].style.display = shown ? '' : 'none';
+    arrows[i][0].parentNode.classList.toggle('has-menu', shown);
+  }
+}
+
+function closeToolbarMenu()
+{
+  if (openMenuBtn != null)
+  {
+    openMenuBtn.setAttribute('aria-expanded', 'false');
+    openMenuBtn = null;
+  }
+
+  toolbarMenuEl.classList.remove('shown');
+  toolbarMenuEl.innerHTML = '';
+}
+
+// The menu opens above its arrow: the iframe ends below the toolbar. The
+// default entry, what a click on the button does, comes first in bold, set
+// off from the others by a line.
+function openToolbarMenu(btn, entries, actions)
+{
+  closeToolbarMenu();
+
+  for (var i = 0; i < entries.length; i++)
+  {
+    (function(entry)
+    {
+      // A line of text, such as the help button's (viewerDiagLines)
+      if (entry.info != null)
+      {
+        var info = document.createElement('div');
+        info.className = 'menu-info';
+        info.textContent = entry.info;
+        toolbarMenuEl.appendChild(info);
+
+        return;
+      }
+
+      var item = document.createElement('button');
+      item.setAttribute('role', 'menuitem');
+      item.textContent = entry.label;
+      item.addEventListener('click', function()
+      {
+        closeToolbarMenu();
+        actions[entry.action]();
+      });
+      toolbarMenuEl.appendChild(item);
+
+      if (entry.isDefault)
+      {
+        item.className = 'default';
+        var line = document.createElement('div');
+        line.className = 'separator';
+        line.setAttribute('role', 'separator');
+        toolbarMenuEl.appendChild(line);
+      }
+    })(entries[i]);
+  }
+
+  toolbarMenuEl.classList.add('shown');
+  openMenuBtn = btn;
+  btn.setAttribute('aria-expanded', 'true');
+
+  var rect = btn.getBoundingClientRect();
+  var left = Math.min(rect.right - toolbarMenuEl.offsetWidth,
+    window.innerWidth - toolbarMenuEl.offsetWidth - 4);
+  toolbarMenuEl.style.left = Math.max(4, left) + 'px';
+  toolbarMenuEl.style.top = Math.max(4, rect.top - toolbarMenuEl.offsetHeight - 4) + 'px';
+  toolbarMenuEl.firstChild.focus();
+}
+
+function toggleToolbarMenu(btn, entries, actions)
+{
+  if (openMenuBtn === btn)
+  {
+    closeToolbarMenu();
+  }
+  else if (entries.length > 0)
+  {
+    openToolbarMenu(btn, entries, actions);
+  }
+}
+
+exportMenuBtn.addEventListener('click', function(e)
+{
+  e.stopPropagation();
+  toggleToolbarMenu(exportMenuBtn, menuEntries().export, MENU_ACTIONS.export);
 });
+
+copyMenuBtn.addEventListener('click', function(e)
+{
+  e.stopPropagation();
+  toggleToolbarMenu(copyMenuBtn, menuEntries().copy, MENU_ACTIONS.copy);
+});
+
+document.addEventListener('click', function(e)
+{
+  if (openMenuBtn != null && !toolbarMenuEl.contains(e.target))
+  {
+    closeToolbarMenu();
+  }
+});
+
+document.addEventListener('keydown', function(e)
+{
+  if (e.key === 'Escape' && openMenuBtn != null)
+  {
+    var btn = openMenuBtn;
+    closeToolbarMenu();
+    btn.focus();
+  }
+});
+
+window.addEventListener('resize', closeToolbarMenu);
 
 fullscreenBtn.addEventListener("click", function()
 {
@@ -6118,10 +12623,9 @@ fullscreenBtn.addEventListener("click", function()
 
 // Expand toggle: bump the inline max-height cap so tall diagrams that
 // fit-zoom out due to height (not width) can use more vertical real
-// estate. Two states — default (480 px) and expanded (1000 px). The
-// host (Claude.ai) only honors sendSizeChanged growth, not shrinks, so
-// going from expanded → default may not actually shrink the iframe in
-// production; the CSS cap will still apply but the iframe stays tall.
+// estate. Two states — default (inlineHeightCap, up to 720 px) and
+// expanded (1000 px). Collapsing shrinks the iframe again: hosts honor
+// sendSizeChanged both ways.
 document.getElementById('expand-btn').addEventListener('click', function()
 {
   var btn = document.getElementById('expand-btn');
@@ -6137,12 +12641,13 @@ document.getElementById('expand-btn').addEventListener('click', function()
   btn.setAttribute('title', label);
   btn.setAttribute('aria-label', label);
   // Resize container to its new natural-fit height (notifies host of
-  // the new desired iframe height), then refit the camera so the new
-  // vertical real estate gets used.
+  // the new desired iframe height), then move the camera to the default
+  // view so the new vertical real estate gets used: fit-whole, or the
+  // readable top of a diagram that is still too tall for that.
   resizeContainerToFit();
   requestAnimationFrame(function()
   {
-    customFitView();
+    defaultFitView();
   });
 });
 
@@ -6167,21 +12672,27 @@ document.getElementById('zoom-out-btn').addEventListener('click', function()
 document.getElementById('zoom-fit-btn').addEventListener('click', function()
 {
   if (streamGraph == null) return;
-  // Fit whenever the camera is off the fitted view — regardless of how
-  // it got there (zoom toggle, mouse pan, interrupted ease). Only when
-  // the diagram is already fitted does the button zoom in.
-  if (dblclickZoomedIn || !cameraAtFitWhole())
+  // In the part of the card the user sees now, also when the chat has
+  // scrolled it since the last report
+  withVisibleContainerArea(function(area)
   {
-    customFitView();
-    return;
-  }
-  var t = computeTopAnchoredTransform(zoomInTargetScale());
-  if (t != null)
-  {
-    animateCameraTo(t.s, t.tx, t.ty, 320);
-  }
-  dblclickZoomedIn = true;
-  updateZoomFitButtonUi();
+    if (streamGraph == null) return;
+    // Fit whenever the camera is off the fitted view — regardless of how
+    // it got there (zoom toggle, mouse pan, interrupted ease). Only when
+    // the diagram is already fitted does the button zoom in.
+    if (dblclickZoomedIn || !cameraAtFitWhole(area))
+    {
+      customFitView(area);
+      return;
+    }
+    var t = computeTopAnchoredTransform(zoomInTargetScale(), area);
+    if (t != null)
+    {
+      animateCameraTo(t.s, t.tx, t.ty, 320);
+    }
+    dblclickZoomedIn = true;
+    updateZoomFitButtonUi();
+  });
 });
 
 // Layout toggle: as-authored ↔ alternative (horizontal or vertical,
@@ -6192,13 +12703,409 @@ layoutBtn.addEventListener('click', function()
   applyLayoutChange(next);
 });
 
-// Help → opens a Discussions topic in the drawio-mcp repo. Use
-// app.openLink because the iframe sandbox lacks allow-popups, so
-// window.open / target=_blank don't work.
-document.getElementById('help-btn').addEventListener('click', function()
+var helpBtn = document.getElementById('help-btn');
+
+function openViewerHelp()
 {
-  app.openLink({ url: "https://github.com/jgraph/drawio-mcp/discussions/33" });
+  openUrl("https://www.drawio.com/docs/manual/generate/ai-assistants/diagram-viewer/");
+}
+
+// Help → a menu with the help, which opens the diagram viewer page of the
+// drawio.com docs through the host (openUrl, because the iframe sandbox lacks
+// allow-popups, so window.open / target=_blank don't work), and the lines of
+// the tooltip. A click opens it with every pointer, the mouse too (prototype):
+// a tooltip shows in no screenshot, and a finger or a pen shows none at all.
+helpBtn.addEventListener('click', function(e)
+{
+  e.stopPropagation();
+  toggleToolbarMenu(helpBtn, [{ label: 'Viewer help', action: 'help', isDefault: true }].concat(
+    viewerDiagLines(true).map(function(line)
+    {
+      return { info: line };
+    })), { help: openViewerHelp });
 });
+
+// Which host draws the frame, and in which browser: Claude Desktop, the
+// claude.ai page in a browser and the apps handle a frame each in their own way
+function viewerHostLine()
+{
+  var host = null;
+  var ctx = null;
+
+  try
+  {
+    host = (app.getHostVersion != null) ? app.getHostVersion() : null;
+    ctx = (app.getHostContext != null) ? app.getHostContext() : null;
+  }
+  catch (e)
+  {
+    // Not connected yet
+  }
+
+  // The first that the user agent names: Electron is Claude Desktop's, and
+  // Version/… Safari a Safari's (no backslashes: this is in a template)
+  var ua = navigator.userAgent || '';
+  var engines = ['Electron/[0-9.]+', 'Edg/[0-9.]+', 'Chrome/[0-9.]+', 'Firefox/[0-9.]+',
+    'Version/[0-9.]+.*Safari', 'AppleWebKit/[0-9.]+'];
+  var engine = null;
+
+  for (var i = 0; i < engines.length && engine == null; i++)
+  {
+    engine = new RegExp(engines[i]).exec(ua);
+  }
+
+  var parts = [(host != null) ? host.name + ' ' + host.version : 'not known yet'];
+
+  if (ctx != null && ctx.platform != null)
+  {
+    parts.push(ctx.platform);
+  }
+
+  if (ctx != null && ctx.displayMode != null)
+  {
+    parts.push(ctx.displayMode);
+  }
+
+  parts.push((engine != null) ? engine[0].replace(/ .*Safari$/, ' Safari') : 'browser not known');
+
+  return parts.join(' · ');
+}
+
+function viewerDiagAgo(t)
+{
+  var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+
+  return (s < 120) ? s + ' s ago' : Math.round(s / 60) + ' min ago';
+}
+
+// What the viewer saw last (viewerDiag): the tool and whether the diagram
+// takes presses, the last press and where it landed, what the cursor tool
+// made of it, what the chat was told, the last error in the frame, and how
+// long ago the frame was loaded (a host that loads it again resets the tool),
+// and the build where no line above names it (withBuild)
+function viewerDiagLines(withBuild)
+{
+  var lines = [];
+  var shown = toolGroupEl.style.display !== 'none' && toolbarEl.style.display !== 'none';
+
+  if (shown)
+  {
+    var rect = toolGroupEl.getBoundingClientRect();
+
+    if (rect.width == 0 || rect.bottom > window.innerHeight || rect.right > window.innerWidth)
+    {
+      shown = 'outside the frame';
+    }
+  }
+
+  lines.push('Tool: ' + ((viewerTool === 'select') ? 'cursor' : 'hand') +
+    ' · diagram ' + ((customViewerInteractive && streamGraph != null) ? 'ready' : 'not ready') +
+    ' · tools ' + ((shown === true) ? 'shown' : (shown || 'hidden')) +
+    ' · ' + selectedCellIds.length + ' marked');
+
+  var p = viewerDiag.pointer;
+
+  lines.push('Last pointer: ' + ((p == null) ? 'none yet' : p.type + ', ' + p.pointerType +
+    ((p.pointerType === 'mouse' && p.button > 0) ? ' button ' + p.button : '') +
+    ', on ' + p.place + ', ' + viewerDiagAgo(p.at) + ' (' + viewerDiag.presses + ' presses, ' +
+    viewerDiag.moves + ' moves in the last)'));
+
+  var o = viewerDiag.outcome;
+
+  lines.push('Last result: ' + ((o == null) ? 'none yet' : o.text + ', ' + viewerDiagAgo(o.at)));
+
+  var c = viewerDiag.chat;
+
+  lines.push('Chat told: ' + ((c == null) ? 'nothing yet' : c.text + ', ' + viewerDiagAgo(c.at)));
+
+  var err = window.__DRAWIO_LAST_ERROR;
+
+  lines.push('Last error: ' + ((err == null) ? 'none' : err.message + ', ' + viewerDiagAgo(err.at)));
+  lines.push('Host: ' + viewerHostLine());
+  lines.push('Frame ' + window.innerWidth + '×' + window.innerHeight + ', loaded ' +
+    viewerDiagAgo(viewerDiag.started) + ((viewerDiag.resets > 0) ? ', diagram reset ' +
+    viewerDiag.resets + '×' : '') + ((withBuild) ? ', viewer ' + window.__DRAWIO_BUILD : ''));
+
+  return lines;
+}
+
+// Its tooltip names the viewer's build: a host can keep an app's HTML from an
+// earlier deploy, which the tool result's _buildId doesn't show
+function refreshViewerDiag()
+{
+  // Not yet set while the script runs
+  if (helpBtn == null)
+  {
+    return;
+  }
+
+  helpBtn.title = 'Viewer help (viewer ' + window.__DRAWIO_BUILD + ')\\n' + viewerDiagLines().join('\\n');
+}
+
+function noteViewerOutcome(text)
+{
+  viewerDiag.outcome = { text: text, at: Date.now() };
+  console.log('[diag]', text);
+  refreshViewerDiag();
+}
+
+function noteViewerChat(text)
+{
+  viewerDiag.chat = { text: text, at: Date.now() };
+  refreshViewerDiag();
+}
+
+function viewerDiagPlace(target)
+{
+  var el = (target != null && target.nodeType !== 1) ? target.parentNode : target;
+
+  if (el == null || typeof el.closest !== 'function')
+  {
+    return 'the frame';
+  }
+
+  var toolBtn = el.closest('#tool-group button');
+
+  if (toolBtn != null)
+  {
+    return (toolBtn.id === 'select-tool-btn') ? 'the cursor tool' : 'the hand tool';
+  }
+
+  if (el.closest('#help-btn') != null)
+  {
+    return 'help';
+  }
+
+  if (el.closest('#toolbar-menu') != null)
+  {
+    return 'menu';
+  }
+
+  if (el.closest('.selection-badge') != null)
+  {
+    return 'the selection badge';
+  }
+
+  if (el.closest('#toolbar') != null)
+  {
+    return 'the toolbar';
+  }
+
+  return (containerEl.contains(el)) ? 'the diagram' : el.tagName.toLowerCase();
+}
+
+// Every press, seen first (on the window, capturing), before a handler
+// can stop it; those on the help button and its menu are left out, so
+// that they show the press before
+['pointerdown', 'pointerup', 'pointercancel'].forEach(function(name)
+{
+  window.addEventListener(name, function(e)
+  {
+    var place = viewerDiagPlace(e.target);
+
+    if (place === 'help' || place === 'menu')
+    {
+      return;
+    }
+
+    if (name === 'pointerdown')
+    {
+      viewerDiag.presses++;
+      viewerDiag.moves = 0;
+    }
+
+    viewerDiag.pointer = { type: name, pointerType: e.pointerType || 'unknown', button: e.button,
+      place: place, at: Date.now() };
+    refreshViewerDiag();
+  }, true);
+});
+
+window.addEventListener('pointermove', function(e)
+{
+  if (e.buttons !== 0)
+  {
+    viewerDiag.moves++;
+  }
+}, true);
+
+helpBtn.addEventListener('pointerenter', refreshViewerDiag);
+helpBtn.addEventListener('focus', refreshViewerDiag);
+refreshViewerDiag();
+
+// The tooltips of the toolbar's buttons and of the selection badge, drawn in
+// the page. The browser's own tooltip (the title) shows only once a real mouse
+// has rested on the button for a while, and in no screenshot, so whoever moves
+// the mouse through the DevTools protocol (Claude in Chrome, a test) never
+// sees it. While the mouse is on such an element its title moves into the
+// tip, so the browser's tooltip doesn't show as well, and comes back when the
+// mouse leaves: the code that sets the titles stays as it is, and a title set
+// meanwhile (the help button's lines) goes into the tip.
+var viewerTipEl = document.getElementById('viewer-tip');
+// The element under the mouse whose title the tip holds
+var viewerTipHost = null;
+var viewerTipTimer = null;
+// When the last tip went away: along the toolbar the next shows at once
+var viewerTipHiddenAt = 0;
+var VIEWER_TIP_DELAY = 500;
+
+var viewerTipObserver = new MutationObserver(function()
+{
+  if (viewerTipHost != null && viewerTipHost.hasAttribute('title'))
+  {
+    holdViewerTip(viewerTipHost);
+
+    if (viewerTipEl.classList.contains('shown'))
+    {
+      showViewerTip();
+    }
+  }
+});
+
+function viewerTipHostOf(el)
+{
+  var host = (el != null && el.closest != null) ? el.closest('[title], [data-viewer-tip]') : null;
+
+  return (host != null && (host.closest('#toolbar') != null ||
+    host.classList.contains('selection-badge'))) ? host : null;
+}
+
+function holdViewerTip(host)
+{
+  var text = host.getAttribute('title');
+
+  if (text != null)
+  {
+    host.setAttribute('data-viewer-tip', text);
+    host.removeAttribute('title');
+  }
+}
+
+function hideViewerTip()
+{
+  clearTimeout(viewerTipTimer);
+
+  if (viewerTipEl.classList.contains('shown'))
+  {
+    viewerTipEl.classList.remove('shown');
+    viewerTipHiddenAt = Date.now();
+  }
+}
+
+// The mouse left: the title goes back where it was
+function releaseViewerTip()
+{
+  hideViewerTip();
+  viewerTipObserver.disconnect();
+
+  if (viewerTipHost != null)
+  {
+    var text = viewerTipHost.getAttribute('data-viewer-tip');
+
+    viewerTipHost.removeAttribute('data-viewer-tip');
+    viewerTipHost.removeAttribute('aria-describedby');
+
+    if (text != null && !viewerTipHost.hasAttribute('title'))
+    {
+      viewerTipHost.setAttribute('title', text);
+    }
+
+    viewerTipHost = null;
+  }
+}
+
+function showViewerTip()
+{
+  var host = viewerTipHost;
+  var text = (host != null) ? host.getAttribute('data-viewer-tip') : null;
+  var r = (host != null && host.isConnected) ? host.getBoundingClientRect() : null;
+
+  // Hidden meanwhile, as the badge when the selection is cleared
+  if (text == null || text === '' || r == null || r.width === 0)
+  {
+    hideViewerTip();
+
+    return;
+  }
+
+  // Measured at the left edge, where nothing narrows it
+  viewerTipEl.style.left = '0px';
+  viewerTipEl.style.top = '0px';
+  viewerTipEl.textContent = text;
+
+  var gap = 6;
+  var w = viewerTipEl.offsetWidth;
+  var h = viewerTipEl.offsetHeight;
+  var vw = document.documentElement.clientWidth;
+  var vh = document.documentElement.clientHeight;
+  var x = Math.max(gap, Math.min(r.left + r.width / 2 - w / 2, vw - w - gap));
+  var y = r.top - h - gap;
+
+  if (y < gap)
+  {
+    y = Math.max(gap, Math.min(r.bottom + gap, vh - h - gap));
+  }
+
+  viewerTipEl.style.left = Math.round(x) + 'px';
+  viewerTipEl.style.top = Math.round(y) + 'px';
+  host.setAttribute('aria-describedby', 'viewer-tip');
+  viewerTipEl.classList.add('shown');
+}
+
+// A mouse or a pen that hovers; a finger shows no tooltip
+document.addEventListener('pointerover', function(e)
+{
+  if (e.pointerType !== 'mouse' && e.pointerType !== 'pen')
+  {
+    return;
+  }
+
+  var host = viewerTipHostOf(e.target);
+
+  if (host === viewerTipHost)
+  {
+    return;
+  }
+
+  releaseViewerTip();
+
+  if (host != null && host.getAttribute('title'))
+  {
+    viewerTipHost = host;
+    holdViewerTip(host);
+    viewerTipObserver.observe(host, { attributes: true, attributeFilter: ['title'] });
+    viewerTipTimer = setTimeout(showViewerTip,
+      (Date.now() - viewerTipHiddenAt < 600) ? 0 : VIEWER_TIP_DELAY);
+  }
+}, true);
+
+document.addEventListener('pointerout', function(e)
+{
+  if (viewerTipHost != null && (e.relatedTarget == null ||
+    !viewerTipHost.contains(e.relatedTarget)))
+  {
+    releaseViewerTip();
+  }
+}, true);
+
+// A press, the wheel or a key hides it until the mouse comes back, as the
+// browser's own does; the title stays in the tip meanwhile, so the browser
+// doesn't show its own instead
+['pointerdown', 'wheel', 'keydown'].forEach(function(name)
+{
+  window.addEventListener(name, function()
+  {
+    clearTimeout(viewerTipTimer);
+
+    if (viewerTipEl.classList.contains('shown'))
+    {
+      viewerTipEl.classList.remove('shown');
+      // Not along the toolbar: the next waits again
+      viewerTipHiddenAt = 0;
+    }
+  }, true);
+});
+
+window.addEventListener('blur', releaseViewerTip);
 
 // When the tab becomes visible, re-notify our size so the host can
 // re-measure the iframe. Don't call customFitView here — that would
@@ -6234,12 +13141,119 @@ window.addEventListener('resize', function()
   streamFollowNewCells(streamGraph, false);
 });
 
+// Drops the button labels ("Open in draw.io", "Copy", the layout-issues chip)
+// when the toolbar is too narrow to show them whole: a squeezed label ends in
+// an ellipsis (CSS), and this hides the labels instead; narrower still, the
+// icons wrap to a second row. Measured with the labels shown each time:
+// when the toolbar's width changes, when a button is shown or hidden, and
+// when a label changes ("Copied!").
+function toolbarLabelsTight()
+{
+  if (toolbarEl.scrollWidth > toolbarEl.clientWidth)
+  {
+    return true;
+  }
+
+  var labels = toolbarEl.querySelectorAll('button span');
+
+  // A label squeezed to nothing counts too (offsetWidth 0 in a shown button);
+  // a hidden one has no scroll width
+  for (var i = 0; i < labels.length; i++)
+  {
+    if (labels[i].parentNode.offsetWidth > 0 && labels[i].scrollWidth > labels[i].clientWidth)
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The toolbar's groups, each a pill: one with no button shown is left out,
+// so no empty frame is drawn. A class, not a style: the MutationObserver
+// below watches the styles.
+var toolbarGroups = Array.prototype.slice.call(toolbarEl.querySelectorAll('.group'));
+
+function toolbarGroupShown(group)
+{
+  for (var i = 0; i < group.children.length; i++)
+  {
+    if (group.children[i].style.display !== 'none')
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function updateToolbarGroups()
+{
+  toolbarGroups.forEach(function(group)
+  {
+    group.classList.toggle('empty', group.style.display === 'none' || !toolbarGroupShown(group));
+  });
+}
+
+function fitToolbarLabels()
+{
+  var heightBefore = toolbarEl.offsetHeight;
+  updateToolbarGroups();
+  toolbarEl.classList.remove('compact', 'chip-compact');
+  var tight = toolbarLabelsTight();
+
+  // The layout-issues chip gives up its label first
+  if (tight && fixLayoutBtn != null && fixLayoutBtn.style.display != 'none')
+  {
+    toolbarEl.classList.add('chip-compact');
+    tight = toolbarLabelsTight();
+  }
+
+  if (tight)
+  {
+    toolbarEl.classList.add('compact');
+  }
+
+  // A wrapped (or unwrapped) toolbar changes the room left for the diagram
+  if (heightBefore > 0 && toolbarEl.offsetHeight != heightBefore)
+  {
+    resizeContainerToFit();
+  }
+}
+
+if (typeof ResizeObserver !== 'undefined')
+{
+  new ResizeObserver(fitToolbarLabels).observe(toolbarEl);
+}
+
+new MutationObserver(fitToolbarLabels).observe(toolbarEl,
+  { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style'] });
+
 app.connect().then(function()
 {
   // Pick up the initial displayMode + safeAreaInsets after handshake.
   applyDisplayModeLayout();
+
+  var caps = app.getHostCapabilities();
+
+  console.log('[export] host capabilities', JSON.stringify(caps));
+
+  if (caps != null && caps.downloadFile != null)
+  {
+    exportSplit.style.display = '';
+  }
+
+  updateToolbarMenus();
 });
     </script>
+    ${semanticJs
+      ? '<!-- The semantic engine (shared/semantic, bundled by src/semantic-bundle.js): defines\n' +
+        '         DrawioSemantic, which lays out a create_semantic_diagram description while it streams\n' +
+        '         and converts Mermaid, PlantUML and CSV as the server does (shared/convert).\n' +
+        '         After the script above, whose icon table, icon resolver and shorthand expansion it reads. -->\n' +
+        '    <script>' + semanticJs + '<\/script>'
+      : ''
+    }
   </body>
 </html>`;
 }
@@ -6374,6 +13388,36 @@ export function processElkBundle(raw)
 }
 
 // ── Diagram validation ───────────────────────────────────────────────────────
+
+var iconResolver = null;
+
+/** The resolver for `icon=` names, built on first use (~10 ms). */
+export function getIconResolver()
+{
+  if (iconResolver == null)
+  {
+    iconResolver = createIconResolver(ICON_TABLE, ICON_DATA);
+  }
+
+  return iconResolver;
+}
+
+/**
+ * Warnings for `icon=` names that matched no icon: the cell keeps its style
+ * and renders as a plain rectangle, so the model should rename it or search.
+ */
+export function unresolvedIconWarnings(unresolved)
+{
+  return unresolved.map(function(u)
+  {
+    return "icon=" + u.name + (u.id != null ? " (cell " + u.id + ")" : "") + " matched no icon" +
+      (u.container ? " for a container: only AWS groups (icon=aws vpc, aws private subnet, aws account, " +
+        "aws region, aws auto scaling group, …) can hold other shapes; style other containers yourself" :
+        ": name the provider and the service as the provider calls it (icon=aws lambda, " +
+        "icon=azure functions, icon=gcp pub sub, icon=kubernetes pod), or call search_shapes and use its style") +
+      ". It renders as a plain rectangle.";
+  });
+}
 
 /**
  * Validate draw.io XML and return errors/warnings.
@@ -6517,20 +13561,46 @@ function validateDiagramXml(xml)
 
 // ── Shape search ── imported from ../../shared/shape-search.js (buildTagMap, searchShapes)
 
+// The tag map over the ~10,000-shape index, built once per index rather than
+// once per server, and only when the first search needs it: building it costs
+// ~100 ms of CPU and several MB. The Node server builds a server per session
+// and the Worker one per request, and building the map for each of them
+// overloaded the Worker's session Durable Objects at ~20 new sessions per
+// second (2026-09-30). The map is read-only after the build, so every server
+// shares it.
+var tagMapCache = new WeakMap();
+
+function getTagMap(shapeIndex)
+{
+  var tagMap = tagMapCache.get(shapeIndex);
+
+  if (tagMap == null)
+  {
+    tagMap = buildTagMap(shapeIndex);
+    tagMapCache.set(shapeIndex, tagMap);
+  }
+
+  return tagMap;
+}
+
 // ── Fallback for clients without an MCP Apps UI ──────────────────────────────
 
 /**
- * A draw.io editor URL carrying the whole diagram in its #create= fragment —
- * the same format the app's "Open in draw.io" button builds
- * (generateDrawioEditUrl) and the mcp-tool-server hands back. The fragment
- * never leaves the browser, so the diagram isn't sent anywhere by opening it.
+ * A draw.io editor URL carrying the whole diagram in its fragment, in the
+ * formats the mcp-tool-server hands back: XML as a raw #R link (no "pop"
+ * effect, unlike the app's "Open in draw.io" button, see
+ * generateDrawioEditUrl), Mermaid as #create={type:"mermaid"}, which draw.io
+ * converts, since without the app nothing has converted it to XML. The
+ * fragment never leaves the browser, so the diagram isn't sent anywhere by
+ * opening it.
  *
  * @param {string} data - draw.io XML, or Mermaid source for type "mermaid"
  *   (the editor converts and lays that out itself).
  * @param {"xml"|"mermaid"} type
+ * @param {string} linkBase - the editor link up to its hash (editorLinkBase)
  * @returns {string}
  */
-function drawioCreateUrl(data, type)
+function drawioEditorUrl(data, type, linkBase)
 {
   const compressed = pako.deflateRaw(encodeURIComponent(data));
   const base64 = btoa(Array.from(compressed, function(b)
@@ -6538,28 +13608,40 @@ function drawioCreateUrl(data, type)
     return String.fromCharCode(b);
   }).join(""));
 
+  if (type === "xml")
+  {
+    return linkBase + "#R" + encodeURIComponent(base64);
+  }
+
   const createObj = { type: type, compressed: true, data: base64, effect: "pop" };
 
-  return "https://app.diagrams.net/?pv=0&grid=0#create=" +
-    encodeURIComponent(JSON.stringify(createObj));
+  if (type === "mermaid")
+  {
+    createObj.version = MERMAID_DEFAULTS_VERSION;
+  }
+
+  return linkBase + "#create=" + encodeURIComponent(JSON.stringify(createObj));
 }
 
 /**
- * Whether the connected client declared that it renders MCP Apps UI
+ * Whether client capabilities declare that the client renders MCP Apps UI
  * resources — the `io.modelcontextprotocol/ui` capability carrying the app
  * mime type. A plain MCP client (Codex CLI, a terminal agent, a script)
  * declares nothing, gets the tool's JSON payload, and never renders the
  * diagram at all; that's who the fallback URL is for.
  *
- * The declaration is the primary signal; createServer also flips a flag when
- * the client actually fetches the app resource, which covers a host that
- * renders through its own negotiation without declaring this capability.
+ * The declaration is the primary signal; createServer also records when the
+ * client actually fetches the app resource, which covers a host that renders
+ * through its own negotiation without declaring this capability.
+ *
+ * @param {object|null|undefined} capabilities - as sent in `initialize`
+ * @returns {boolean}
  */
-function clientDeclaresUi(server)
+export function capabilitiesDeclareUi(capabilities)
 {
   try
   {
-    const ui = getUiCapability(server.server.getClientCapabilities());
+    const ui = getUiCapability(capabilities);
 
     return ui != null && Array.isArray(ui.mimeTypes) &&
       ui.mimeTypes.includes(RESOURCE_MIME_TYPE);
@@ -6571,10 +13653,77 @@ function clientDeclaresUi(server)
 }
 
 /**
+ * Clients that declare the UI capability but never render the app, by the
+ * `clientInfo` they send in `initialize`. ChatGPT Work runs a plugin's own
+ * MCP server (the plugin page's starter prompts insert a plugin:// mention)
+ * through OpenAI's hosted Codex harness. The harness declares the capability,
+ * but the page shows its calls as a "Made N tool calls" line and never the
+ * app, so users got neither the diagram nor the link (2026-10-31). The same
+ * server reached as the app (an app:// mention, client "openai-mcp") renders.
+ * The harness is a Codex build without a release version; the Codex app and
+ * CLI send their real version and keep their declaration.
+ */
+var UI_DECLARED_NOT_RENDERED = [{ name: "codex-mcp-client", version: "0.0.0" }];
+
+/**
+ * What `initialize` says about the client and the app: "renders" when it
+ * declares the UI capability (capabilitiesDeclareUi), "hidden" when it
+ * declares it but is one of the clients known not to render
+ * (UI_DECLARED_NOT_RENDERED), "none" when it doesn't declare it. A client
+ * that declares nothing can still render (Claude.ai often doesn't declare it
+ * up front), which is why only "hidden" is treated as certain.
+ *
+ * @param {object|null|undefined} capabilities - as sent in `initialize`
+ * @param {object|null|undefined} clientInfo - as sent in `initialize`
+ * @returns {"renders"|"hidden"|"none"}
+ */
+export function clientUiState(capabilities, clientInfo)
+{
+  if (!capabilitiesDeclareUi(capabilities))
+  {
+    return "none";
+  }
+
+  var hidden = UI_DECLARED_NOT_RENDERED.some(function(client)
+  {
+    return clientInfo != null && clientInfo.name === client.name &&
+      clientInfo.version === client.version;
+  });
+
+  return hidden ? "hidden" : "renders";
+}
+
+/** Whether `initialize` says the client renders the app (clientUiState). */
+export function clientRendersUi(capabilities, clientInfo)
+{
+  return clientUiState(capabilities, clientInfo) === "renders";
+}
+
+/** clientUiState for the client this server was initialized by. */
+function clientUiStateOf(server)
+{
+  return clientUiState(server.server.getClientCapabilities(),
+    server.server.getClientVersion());
+}
+
+/**
  * Adds an "open in draw.io" text block for clients that don't render the
  * app, and nothing at all for the ones that do — without it those clients
- * get a JSON payload and no diagram anywhere. The wording stays true even
- * if the detection is wrong and the diagram did render.
+ * get a JSON payload and no diagram anywhere.
+ *
+ * For most of them the server only knows that the client didn't declare the
+ * UI capability, and some of those do show the diagram (Claude.ai), so the
+ * note stays a condition. Worded as a fact ("assume the user can't see this
+ * one", 1.4.5), Claude showed the diagram and told the user it didn't.
+ *
+ * For a "hidden" client (clientUiState) the server knows the user sees
+ * nothing, and the condition was ignored: the model in ChatGPT Work assumed
+ * the diagram showed and left the link out. That note says so and first
+ * points the model at the draw.io app's create_diagram: ChatGPT Work offers
+ * the same server as the plugin's MCP server, which never renders, and as
+ * the app, which does. A model can't copy a link of several KB reliably (in
+ * Work, its copy broke off after 447 characters), and a shorter link would
+ * have to store the diagram, which the service doesn't do.
  *
  * Everything the app does to a diagram (Mermaid conversion, the ELK
  * postLayout, libavoid routing) happens inside it, so an XML URL carries the
@@ -6585,11 +13734,15 @@ function clientDeclaresUi(server)
  *
  * @param {Array} content - the tool result's content blocks, appended to
  * @param {boolean} rendersInline - whether the client renders the app
+ * @param {boolean} hidden - whether the client is known not to show it
  * @param {string} data - XML, or the Mermaid source for type "mermaid"
  * @param {"xml"|"mermaid"} type
  * @param {string|null} postLayout - the requested postLayout, if any
+ * @param {string} linkBase - the editor link up to its hash (editorLinkBase)
+ * @param {string} [tool] - the tool that was called, when it isn't
+ *   create_diagram: the one whose arguments the app's tool takes too
  */
-function appendOpenUrl(content, rendersInline, data, type, postLayout)
+function appendOpenUrl(content, rendersInline, hidden, data, type, postLayout, linkBase, tool)
 {
   if (rendersInline) return;
 
@@ -6601,8 +13754,33 @@ function appendOpenUrl(content, rendersInline, data, type, postLayout)
     data = withElkLayout(data);
   }
 
-  var note = "If this client doesn't show the diagram inline, open it in the " +
-    "draw.io editor (give the user this link):\n" + drawioCreateUrl(data, type);
+  // draw.io converts Mermaid and CSV behind a #create= link, but not
+  // PlantUML, which only the viewer converts here: no link, a redraw.
+  if (type === "plantuml")
+  {
+    content.push({ type: "text", text: (hidden ?
+      "This client doesn't show draw.io diagrams, so the user can't see this " +
+      "one. If another draw.io " + (tool || "create_diagram") + " tool is available to you that " +
+      "shows diagrams in the conversation (the draw.io app in ChatGPT), call " +
+      "that one with the same arguments. Otherwise" :
+      "If this client doesn't show the diagram inline:") +
+      " a draw.io link can't carry PlantUML, so to give the user a link to " +
+      "the diagram in the draw.io editor, draw it again with create_diagram " +
+      "as `mermaid` or `xml`." });
+
+    return;
+  }
+
+  var note = hidden ?
+    "This client doesn't show draw.io diagrams, so the user can't see this " +
+    "one. If another draw.io " + (tool || "create_diagram") + " tool is available to you that " +
+    "shows diagrams in the conversation (the draw.io app in ChatGPT), call " +
+    "that one with the same arguments. Otherwise give the user this link, " +
+    "which opens the diagram in the draw.io editor:\n" :
+    "If this client doesn't show the diagram inline, open it in the " +
+    "draw.io editor (give the user this link):\n";
+
+  note += drawioEditorUrl(data, type, linkBase);
 
   if (type === "xml" && postLayout)
   {
@@ -6613,7 +13791,714 @@ function appendOpenUrl(content, rendersInline, data, type, postLayout)
   content.push({ type: "text", text: note });
 }
 
+/**
+ * The note that ends every create_diagram result: the user sees the diagram
+ * itself, so the reply after it can be short.
+ *
+ * Without it the model summarized the diagram the user was looking at:
+ * with a client that renders the app, the median answer after the diagram
+ * shrank from 408 to 115 output tokens with Sonnet and from 605 to 97 with
+ * Opus, and ended 1.3 and 4.3 s sooner (`claude -p`, November 2026, see
+ * AGENTS.md). It stays the last block, after the link and any warnings,
+ * and leaves room for what the user asked for, for redrawing, and for the
+ * reference's offer of a next step. Only where the client is known to
+ * render the app does it say that the user sees the diagram in the chat;
+ * elsewhere the link may be how they see it (appendOpenUrl), and the reply
+ * is short besides that link.
+ *
+ * A "hidden" client never shows the diagram, and appendOpenUrl has just
+ * told the model so. There the note claims nothing about what the user
+ * sees and doesn't make the link optional: in ChatGPT Work the model
+ * already took a conditional note as leave to drop the link.
+ *
+ * Result text only: the tool definitions stay as they are, since a changed
+ * definition means a new review of the ChatGPT app.
+ *
+ * @param {Array} content - the tool result's content blocks, appended to
+ * @param {boolean} rendersInline - whether the client renders the app
+ * @param {boolean} hidden - whether the client is known not to show it
+ */
+function appendAnswerNote(content, rendersInline, hidden)
+{
+  var note;
+
+  if (rendersInline)
+  {
+    note = "The user already sees this diagram in the chat, so don't " +
+      "describe or list what it shows. Once you're done drawing, reply in " +
+      "at most two sentences unless the user asked for an explanation: for " +
+      "example what you assumed or changed, or an offer of a next step.";
+  }
+  else if (hidden)
+  {
+    note = "Don't describe or list what the diagram shows: the user will " +
+      "look at it themselves. Once you're done drawing, reply in at most " +
+      "two sentences besides the link unless the user asked for an " +
+      "explanation: for example what you assumed or changed, or an offer " +
+      "of a next step.";
+  }
+  else
+  {
+    note = "The user sees the diagram itself, inline or through the link, " +
+      "so don't describe or list what it shows. Once you're done drawing, " +
+      "reply in at most two sentences besides the link, if you give it, " +
+      "unless the user asked for an explanation: for example what you " +
+      "assumed or changed, or an offer of a next step.";
+  }
+
+  content.push({ type: "text", text: note });
+}
+
 // ── Server ───────────────────────────────────────────────────────────────────
+
+// The CSP of the app resource. icons.diagrams.net: remote icon images
+// referenced by search_shapes icon-service results (shape=image styles).
+// fonts.googleapis.com / fonts.gstatic.com: Google fonts of fontSource styles
+// (the viewer links the font CSS, which loads the font files), e.g. Recursive
+// in Mermaid 12 diagrams. The redirect domains are where the viewer's links
+// go: Open in draw.io and Help. app.diagrams.net is a connect domain only for
+// ChatGPT's fullscreen "Open in draw.io" button: it takes the target the
+// viewer passes to setOpenInAppUrl only from the connect domains or the
+// widget domain, and otherwise opens ui.domain (Not Found). The viewer
+// fetches nothing from there. A self-hosted editor (DRAWIO_BASE_URL) is added
+// to both lists for the same two links (withEditorOrigin); the viewer still
+// loads its images from app.diagrams.net.
+var RESOURCE_DOMAINS = ["https://viewer.diagrams.net", "https://app.diagrams.net", "https://icons.diagrams.net",
+  "https://fonts.googleapis.com", "https://fonts.gstatic.com"];
+var CONNECT_DOMAINS = ["https://viewer.diagrams.net", "https://app.diagrams.net",
+  "https://fonts.googleapis.com", "https://fonts.gstatic.com"];
+var REDIRECT_DOMAINS = ["https://app.diagrams.net", "https://www.drawio.com"];
+
+/** A list of CSP domains with the origin of the editor link added. */
+function withEditorOrigin(domains, linkBase)
+{
+  var origin = new URL(linkBase).origin;
+
+  return domains.indexOf(origin) === -1 ? domains.concat([origin]) : domains;
+}
+
+// The values create_diagram accepts for its pass options (its inputSchema uses
+// them) — also the only arguments recovered when a model writes them into the
+// XML string (leakedArguments).
+var XML_OPTION_VALUES =
+{
+  postLayout: ["elk"],
+  direction: ["vertical", "horizontal"],
+  routing: ["libavoid"],
+};
+
+// An argument read through normalizeOptionValue before it is validated, so
+// null, "none", another case or LR/TB pass instead of failing the call.
+// z.preprocess advertises the schema it wraps, so tools/list doesn't change.
+// An optional schema goes inside: outside, .optional() lets only undefined
+// through and null would fail before it is mapped. A value the schema still
+// rejects goes on as the model wrote it, so the error quotes it.
+function lenient(name, schema)
+{
+  return z.preprocess(function(value)
+  {
+    var normalized = normalizeOptionValue(name, value);
+
+    return schema.safeParse(normalized).success ? normalized : value;
+  }, schema);
+}
+
+// z.enum with the message zod 3 gave, which quotes the value the model wrote
+// ("Invalid enum value. Expected 'libavoid', received 'Orthogonal'"): zod 4's
+// own names only the values allowed. A missing value keeps zod's message.
+function optionEnum(values)
+{
+  return z.enum(values,
+  {
+    error: function(issue)
+    {
+      if (issue.input === undefined)
+      {
+        return undefined;
+      }
+
+      var received = (typeof issue.input === "string") ? "'" + issue.input + "'" : typeof issue.input;
+
+      return "Invalid enum value. Expected " + values.map(function(value)
+      {
+        return "'" + value + "'";
+      }).join(" | ") + ", received " + received;
+    }
+  });
+}
+
+// An input schema listed in tools/list as zod 3 listed it, the listing the
+// directories (OpenAI, Claude) reviewed: zod 4's toJSONSchema leaves
+// additionalProperties out where other keys are dropped (false before) and
+// writes {} where they are passed on (true before). It writes the metadata
+// over the schema's own; what a call may send doesn't change.
+function listedObject(object, otherKeys)
+{
+  return object.meta({ additionalProperties: otherKeys });
+}
+
+// The first words of the Mermaid diagram types draw.io converts, as
+// mermaidDiagramType returns them (lowercased). A Mermaid diagram passed as
+// create_diagram's xml is recognized by them; the list in the tool
+// description names the types of the reference.
+var MERMAID_DIAGRAM_TYPES =
+[
+  "flowchart", "graph", "sequencediagram", "classdiagram", "classdiagram-v2",
+  "statediagram", "statediagram-v2", "erdiagram", "gantt", "pie", "journey",
+  "gitgraph", "mindmap", "timeline", "quadrantchart", "xychart", "xychart-beta",
+  "sankey", "sankey-beta", "requirementdiagram", "c4context", "c4container",
+  "c4component", "c4dynamic", "c4deployment", "block", "block-beta",
+  "architecture", "architecture-beta", "packet", "packet-beta", "kanban",
+  "radar", "radar-beta", "treemap", "treemap-beta", "treeview-beta",
+  "venn-beta", "ishikawa-beta", "zenuml", "wardley-beta", "eventmodeling",
+  // Converted too, though the reference doesn't teach them
+  "eventmodeling-beta", "flowchart-elk", "swimlane-beta", "usecase-beta",
+  "agentflow-beta", "cynefin-beta", "railroad-beta", "railroad-ebnf-beta",
+  "railroad-abnf-beta", "railroad-peg-beta",
+];
+
+function isMermaidSource(text)
+{
+  return MERMAID_DIAGRAM_TYPES.indexOf(mermaidDiagramType(text)) !== -1;
+}
+
+// PlantUML and draw.io CSV are converted in the viewer, with draw.io's own
+// converters, as in draw.io's Arrange > Insert > Advanced: PlantUML with
+// drawio-plantuml (mxPlantUmlToDrawio, loaded from the CDN when a diagram
+// needs it), CSV with the CSV import in the viewer bundle. The server only
+// checks what would fail there, so the model can correct it.
+
+var FORMAT_NAMES = { mermaid: "Mermaid", plantuml: "PlantUML", csv: "CSV" };
+
+/**
+ * What the model is told about a converted diagram: for one converted here,
+ * what it got and how to change it; for a type left to the viewer, that
+ * draw.io's converter there draws it and the server checked less.
+ *
+ * @param {string} format - "mermaid", "plantuml" or "csv"
+ * @param {object} conversion - convertSource's result
+ * @param {string} [postLayout] - a postLayout the server didn't apply
+ * @param {boolean} [elk] - the viewer lays the cells out again with ELK
+ * @returns {string}
+ */
+export function convertedNote(format, conversion, postLayout, elk)
+{
+  var name = FORMAT_NAMES[format] || format;
+
+  if (conversion.xml == null)
+  {
+    var type = typeName(format, conversion.type);
+    var what = conversion.reason != null ? name + " with " + conversion.reason + " is" :
+      name + (type != null ? " " + type : "") + " diagrams are";
+
+    return "Note: " + what + " converted by draw.io's own " + (format === "csv" ? "import" : "converter") +
+      " in the viewer, not on the server, so this result has no draw.io XML and the server checked " +
+      (format === "mermaid" ? "only the header" : "only the outline") + ".";
+  }
+
+  var st = conversion.stats || {};
+  var parts = [];
+
+  if (st.nodes != null)
+  {
+    parts.push(st.nodes + (conversion.type === "sequence" ? " participants" : (conversion.type === "er" ? " tables" : " shapes")));
+  }
+
+  if (st.edges != null)
+  {
+    parts.push(st.edges + (conversion.type === "sequence" ? " messages" : (conversion.type === "er" ? " relationships" : " connectors")));
+  }
+
+  if (st.groups)
+  {
+    parts.push(st.groups + " groups");
+  }
+
+  return "Converted from " + name + " (" + conversion.type + ") on the server into editable draw.io cells" +
+    (parts.length > 0 ? " (" + parts.join(", ") + ")" : "") + ", laid out and styled; the XML above is the diagram. " +
+    "To change it, send the changed " + name + " again; for what " + name + " can't say (moving or restyling single " +
+    "shapes), pass this XML as `xml` instead." +
+    (elk ? " The viewer lays it out again with ELK (postLayout); to change it as XML, start from the diagram as shown, " +
+      "which the viewer sends you, not from this XML." : "") +
+    (postLayout ? " postLayout was not applied: the server laid out the diagram." : "");
+}
+
+// The line PlantUML starts with (@startuml, @startmindmap, @startgantt, …)
+// and the one it ends with.
+var PLANTUML_START = /^\s*@start[a-z]+\b/im;
+var PLANTUML_END = /^\s*@end[a-z]+\b/im;
+
+/**
+ * Whether the text is PlantUML: it has an @start… line. Mermaid and draw.io
+ * XML never do, so a PlantUML diagram passed as xml or mermaid is recognized.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isPlantUmlSource(text)
+{
+  return typeof text === "string" && PLANTUML_START.test(text);
+}
+
+/**
+ * What is wrong with a PlantUML diagram before it is converted, or null.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+function plantUmlProblem(text)
+{
+  if (!PLANTUML_START.test(text) || !PLANTUML_END.test(text))
+  {
+    return "PlantUML needs its @start and @end lines: wrap the diagram in @startuml and @enduml " +
+      "(or the @start… and @end… lines of its type, such as @startmindmap and @endmindmap).";
+  }
+
+  return null;
+}
+
+/**
+ * The CSV as draw.io's CSV import reads it: its configuration lines start
+ * with # in the first column, so blank lines before them are removed.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function trimCsv(text)
+{
+  return text.replace(/^(?:[ \t]*\r?\n)+/, "");
+}
+
+/**
+ * The PlantUML or CSV source in create_diagram's arguments, or null. Like
+ * the server, it counts a format only when its text is more than white space,
+ * since some hosts send the parameters a call doesn't use as "". The viewer
+ * reads the tool input with it, so it draws what the result will carry and
+ * leaves an XML or Mermaid diagram beside an empty plantuml or csv alone.
+ *
+ * @param {object} args - the tool input, possibly partial
+ * @returns {{format: string, text: string}|null} the CSV trimmed by trimCsv
+ */
+function sourceArgument(args)
+{
+  if (args == null)
+  {
+    return null;
+  }
+
+  if (typeof args.plantuml === "string" && args.plantuml.trim().length > 0)
+  {
+    return { format: "plantuml", text: args.plantuml };
+  }
+
+  if (typeof args.csv === "string" && args.csv.trim().length > 0)
+  {
+    return { format: "csv", text: trimCsv(args.csv) };
+  }
+
+  return null;
+}
+
+/**
+ * What is wrong with a draw.io CSV before it is imported, or null: it needs a
+ * header line and a data line after the # configuration lines, and the
+ * orgchart layout needs a draw.io bundle the chat view doesn't load (the
+ * server's conversion draws it in layers).
+ *
+ * @param {string} text - trimmed by trimCsv
+ * @param {boolean} [converted] - the server converts this CSV
+ * @returns {string|null}
+ */
+function csvProblem(text, converted)
+{
+  var lines = text.split("\n");
+  var index = 0;
+  var orgChart = text.indexOf("mxOrgChartLayout") >= 0;
+
+  while (index < lines.length && lines[index].charAt(0) === "#")
+  {
+    var line = lines[index].replace(/\r$/, "");
+    var colon = line.indexOf(":");
+
+    if (line.charAt(1) !== "#" && colon > 0 && line.substring(1, colon).trim() === "layout" &&
+      line.substring(colon + 1).trim() === "orgchart")
+    {
+      orgChart = true;
+    }
+
+    index++;
+  }
+
+  var data = lines.slice(index).filter(function(l)
+  {
+    return l.trim().length > 0;
+  });
+
+  if (data.length < 2)
+  {
+    return "The CSV needs a header line and at least one data line after its # configuration lines.";
+  }
+
+  if (orgChart && !converted)
+  {
+    return "The orgchart layout isn't available here. Use `# layout: verticaltree` (or horizontaltree, " +
+      "verticalflow, horizontalflow, organic, circle or auto) instead.";
+  }
+
+  return null;
+}
+
+/**
+ * The passes every XML diagram goes through before the payload goes anywhere
+ * (create_diagram after the repair and the shorthand expansion, and
+ * create_semantic_diagram).
+ *
+ * @param {string} xml - draw.io XML
+ * @returns {string}
+ */
+function finishDiagramXml(xml)
+{
+  // Repair the model: edges to the nearest common ancestor of their
+  // terminals (LLM XML parks them on the layer, which renders fine but lays
+  // out wrong — ELK reads an edge in the frame of the node containing it, so
+  // a connector between two cells inside one container escapes it,
+  // jgraph/drawio-mcp#64), a geometry for edges written without one (they
+  // don't render at all), and containers grown around children they would
+  // clip. Same repairs as the desktop CLI's --normalize; doing them here
+  // keeps the layout pass free of hierarchy side effects, and the
+  // open-in-draw.io URL carries the corrected diagram too.
+  xml = normalizeDiagram(xml).xml;
+  // A waypoint less than 3 px off a fixed connection point's line is moved
+  // onto it: off by a pixel, the router adds a jog of that size at the
+  // shape, and an arrowhead on it points along the side.
+  xml = snapWaypoints(xml).xml;
+  // Edges end at labels outside the shape (labelPerimeter=1, as on icons
+  // from draw.io's sidebar): a connection from below ends under the icon's
+  // name instead of crossing it. New cells only - draw.io keeps existing
+  // diagrams as they are.
+  xml = addLabelPerimeters(xml).xml;
+  // Edge labels: the label gap (the line stops at the text, no white box),
+  // and on straight horizontal edges the label sits just above the line
+  // where it fits.
+  xml = fitEdgeLabels(xml).xml;
+
+  return xml;
+}
+
+/**
+ * The semantic diagram types create_semantic_diagram offers by default, on
+ * request: its description has the model take it only when the user asks
+ * for a quick or economical diagram (describeTool's onRequest), and use
+ * create_diagram otherwise. The types that passed the blind judgement on the
+ * held-out prompts (SEMANTIC_TYPES_READY); offered for every request, they
+ * failed the live judgement for Sonnet on flowcharts without lanes
+ * (shared/semantic/MEASUREMENTS.md, ninth measurement), so they are
+ * offered only on request (shared/semantic/FAST-MODE.md).
+ */
+export const SEMANTIC_TYPES_ON = ["flowchart", "swimlane"];
+
+/**
+ * The types that passed that judgement on the held-out prompts, for both
+ * models and on three runs: what DRAWIO_SEMANTIC_TYPES=on offers. Adding a
+ * type to SEMANTIC_TYPES_ON changes tools/list (a new review of the ChatGPT
+ * app).
+ */
+export const SEMANTIC_TYPES_READY = ["flowchart", "swimlane"];
+
+/**
+ * How the tool reads placement: every node names its cell (row, col) in one
+ * grid for the whole diagram. The variant the judgement was made with
+ * (`semantic-rows` in bench/), so the description, the schema, the server's
+ * layout and the viewer's preview all use it.
+ */
+const SEMANTIC_HINTS = "ask";
+
+/**
+ * What the tool tells the model after the size rule refused a description
+ * (shared/semantic/index.js says it is too large). As XML: sent on as
+ * "larger", models took create_diagram's Mermaid with ELK for a large
+ * flowchart, which lost every judgement. No number, so a model doesn't cut
+ * the description down to it. The viewer finds this sentence in the error
+ * and shows the user a note instead of an error.
+ */
+export const SEMANTIC_TOO_LARGE_NEXT = "Draw it with create_diagram instead, as XML you place yourself, with all of " +
+  "its content. Don't shorten the description to fit.";
+
+/**
+ * The semantic types to offer from a comma-separated list
+ * (DRAWIO_SEMANTIC_TYPES): the supported ones, in the order given. Unset,
+ * the default; "on" (or "true", "1"), the types that passed the judgement,
+ * also in a list ("on,er"); empty or "off", none. A type that is described
+ * as another one (swimlane as a flowchart, network as an architecture)
+ * brings that one along, so the description names a type of the enum.
+ *
+ * @param {string|undefined} value
+ * @returns {string[]}
+ */
+/**
+ * The formats create_diagram converts on the server (shared/convert), from
+ * DRAWIO_CONVERT: unset, `on`, `true` or `1` all of them (mermaid, plantuml,
+ * csv), `off` (or `false`, `0`) none, so every diagram source is converted in
+ * the viewer by draw.io's own converters, as before; a comma list the
+ * formats it names.
+ *
+ * @param {string|undefined} value
+ * @returns {string[]}
+ */
+export function resolveConvertFormats(value)
+{
+  if (value == null || /^\s*(on|true|1)?\s*$/i.test(String(value)))
+  {
+    return CONVERT_FORMATS.slice();
+  }
+
+  if (/^\s*(off|false|0)\s*$/i.test(String(value)))
+  {
+    return [];
+  }
+
+  return String(value).split(",").map(function(t) { return t.trim().toLowerCase(); })
+    .filter(function(t, i, all) { return CONVERT_FORMATS.indexOf(t) >= 0 && all.indexOf(t) === i; });
+}
+
+export function resolveSemanticTypes(value)
+{
+  if (value == null)
+  {
+    return SEMANTIC_TYPES_ON.slice();
+  }
+
+  var out = [];
+  var add = function(t)
+  {
+    // the description of a swimlane is the flowchart's, and a network's the
+    // architecture's (SEMANTIC_DESCRIBED_BY): the type it names is offered too
+    var by = SEMANTIC_DESCRIBED_BY[t];
+
+    if (by != null && out.indexOf(by) < 0 && SEMANTIC_SUPPORTED_TYPES.indexOf(by) >= 0)
+    {
+      out.push(by);
+    }
+
+    if (SEMANTIC_SUPPORTED_TYPES.indexOf(t) >= 0 && out.indexOf(t) < 0)
+    {
+      out.push(t);
+    }
+  };
+
+  String(value).split(",").forEach(function(t)
+  {
+    t = t.trim().toLowerCase();
+
+    if (t === "on" || t === "true" || t === "1")
+    {
+      SEMANTIC_TYPES_READY.forEach(add);
+    }
+    else
+    {
+      add(t);
+    }
+  });
+
+  return out;
+}
+
+// A list in a description read as the engine reads it (readList in
+// shared/semantic/spec.js), so the call doesn't fail on what the viewer's
+// preview already draws: its JSON text, one item alone, items as one string
+// with `|` between them, and null for none. JSON text that doesn't parse
+// goes on as written, and fails.
+function jsonList(value)
+{
+  if (value == null)
+  {
+    return undefined;
+  }
+
+  if (typeof value === "string" && /^\s*[\[{]/.test(value))
+  {
+    try
+    {
+      JSON.parse(value);
+    }
+    catch (e)
+    {
+      return value;
+    }
+  }
+
+  var list = readSemanticList(value);
+
+  // an entry that is null (a trailing comma's) is no entry
+  return Array.isArray(list) ? list.filter(function(item) { return item != null; }) : list;
+}
+
+// A text in a description as the engine reads it (str in
+// shared/semantic/spec.js): a number for its text, null for none.
+function looseText(value)
+{
+  if (value === null)
+  {
+    return undefined;
+  }
+
+  return (typeof value === "number" || typeof value === "boolean") ? String(value) : value;
+}
+
+// A row or a column: a whole number, or its text ("2", "2.0").
+function looseInteger(value)
+{
+  if (value === null || value === "")
+  {
+    return undefined;
+  }
+
+  return (typeof value === "string" && /^\s*\d+(\.0*)?\s*$/.test(value)) ? Number(value) : value;
+}
+
+// The rows of a table: a list, or one string with `|` between them; a row
+// may be an object ({name, type, key}).
+function fieldList(value)
+{
+  var rows = jsonList(value);
+
+  return Array.isArray(rows) ? rows.map(semanticFieldText) : rows;
+}
+
+// A whole number, listed as `"type": "integer"` alone, as in the schema the
+// benchmark ran with: zod 4's .int() also lists the safe-integer range as
+// minimum and maximum. So the check is a refinement, with zod 3's message,
+// and the type comes from the metadata, which toJSONSchema writes over the
+// schema's own.
+function semanticInteger()
+{
+  return z.number().refine(Number.isInteger, { error: "Expected integer, received float" })
+    .meta({ type: "integer" });
+}
+
+// One key of a node, an edge or a group from its JSON Schema
+// (describeSchema): the same type and description, read leniently. An empty
+// description isn't listed (zod 4 would list it as "").
+function semanticProperty(prop, required)
+{
+  var schema = (prop.type === "integer") ? semanticInteger() :
+    (prop.type === "array") ? z.array(z.string()) : z.string();
+  var read = (prop.type === "integer") ? looseInteger : (prop.type === "array") ? fieldList : looseText;
+  var loose = z.preprocess(read, required ? schema : schema.optional());
+
+  return prop.description ? loose.describe(prop.description) : loose;
+}
+
+// The entries of nodes, edges or groups: the keys of the schema, any other
+// key passed on to the engine. `alias` fills the required keys from what the
+// engine also reads (a node that is its id alone, `source` for `from`).
+function semanticItems(list, alias)
+{
+  var shape = {};
+  var required = list.items.required || [];
+
+  Object.keys(list.items.properties).forEach(function(key)
+  {
+    shape[key] = semanticProperty(list.items.properties[key], required.indexOf(key) >= 0);
+  });
+
+  return z.array(z.preprocess(alias, listedObject(z.object(shape).passthrough(), true)));
+}
+
+// A node or a group may be its id alone, and its label stands for a missing id.
+function namedItem(item)
+{
+  if (typeof item === "string" || typeof item === "number")
+  {
+    return { id: String(item) };
+  }
+
+  return (item != null && typeof item === "object" && item.id == null && item.label != null) ?
+    Object.assign({}, item, { id: item.label }) : item;
+}
+
+// `source` and `target` are read as `from` and `to`.
+function edgeItem(item)
+{
+  if (item != null && typeof item === "object" && ((item.from == null && item.source != null) ||
+      (item.to == null && item.target != null)))
+  {
+    return Object.assign({}, item, { from: item.from != null ? item.from : item.source,
+      to: item.to != null ? item.to : item.target });
+  }
+
+  return item;
+}
+
+/**
+ * How a change of a diagram drawn from a description keeps its layout: the
+ * model passes the layout of this result back with the changed description
+ * (shared/semantic/keep.js). Without it every shape could move.
+ *
+ * @param {string} layout - the layout of the result
+ * @returns {string}
+ */
+function semanticChangeNote(layout)
+{
+  return "To change this diagram, call create_semantic_diagram again with layout \"" + layout + "\" and the whole changed " +
+    "description: the same ids, and the same row and col for what stays where it is. Pass this layout also when you add, " +
+    "move or renumber cells: then only what the change needs room for moves, and without it every shape can move.";
+}
+
+/**
+ * The input schema of create_semantic_diagram for the types offered. The
+ * keys, their types and what the model reads about them come from
+ * describeSchema (shared/semantic/description.js), the schema the benchmark
+ * ran with; the values are read as the engine reads them, so a call doesn't
+ * fail on what the viewer's preview already drew. Keys the schema doesn't
+ * name (`lanes`, `direction`) go on to the engine.
+ *
+ * @param {string[]} offered - the types offered
+ * @returns {object} a zod object
+ */
+function semanticInputSchema(offered)
+{
+  var schema = describeSemanticSchema(offered, { hints: SEMANTIC_HINTS });
+  var props = schema.properties;
+  // a list is described where the measured schema describes it, and not otherwise
+  var describe = function(zodSchema, prop)
+  {
+    return prop.description ? zodSchema.describe(prop.description) : zodSchema;
+  };
+  var shape =
+  {
+    // any case and the engine's aliases (erd, schema); a type that isn't
+    // offered goes on as written, so the error quotes it
+    type: z.preprocess(function(value)
+    {
+      var name = semanticTypeName(value);
+
+      return (offered.indexOf(name) >= 0) ? name : value;
+    // The size rules (MAX_NODES, MAX_NODES_WITHOUT_LANES) aren't named here:
+    // with the limit in this text Sonnet left steps out to stay under it, so
+    // the model describes the whole diagram and the server sends one that is
+    // too large to create_diagram (SEMANTIC_TOO_LARGE_NEXT).
+    }, optionEnum(offered)).describe("The diagram type."),
+    title: z.preprocess(looseText, z.string().optional()).describe("A title shown above the diagram."),
+  };
+
+  // The layout of the last result, for a change (shared/semantic/keep.js).
+  // Any text: one that isn't a layout is drawn anew with a warning.
+  if (props.layout != null)
+  {
+    shape.layout = semanticProperty(props.layout, false);
+  }
+
+  shape.nodes = describe(z.preprocess(jsonList, semanticItems(props.nodes, namedItem)), props.nodes);
+  shape.edges = describe(z.preprocess(jsonList, semanticItems(props.edges, edgeItem).optional()), props.edges);
+
+  if (props.groups != null)
+  {
+    shape.groups = describe(z.preprocess(jsonList, semanticItems(props.groups, namedItem).optional()), props.groups);
+  }
+
+  return listedObject(z.object(shape).passthrough(), true);
+}
 
 /**
  * Create a new MCP server instance with the create_diagram tool + UI resource.
@@ -6621,79 +14506,130 @@ function appendOpenUrl(content, rendersInline, data, type, postLayout)
  * @param {string} html - The pre-built, self-contained HTML string.
  * @param {object} [options] - Options.
  * @param {string} [options.domain] - Widget domain for ChatGPT sandbox rendering (e.g. "https://mcp.draw.io").
- * @param {string} [options.xmlReference] - XML generation reference text for the tool description.
- * @param {string} [options.mermaidReference] - Mermaid syntax reference text appended to the tool description.
+ * @param {string} [options.xmlReference] - XML generation reference, returned by get_drawio_reference for format "xml".
+ * @param {string} [options.mermaidReference] - Mermaid syntax reference, returned by get_drawio_reference for format "mermaid".
  * @param {Array} [options.shapeIndex] - Shape search index array from search-index.json.
  * @param {string|null} [options.iconServiceUrl] - Base URL of the draw.io icon service used to supplement sparse search_shapes results (default: icons.diagrams.net). Pass null to disable icon supplementation.
  * @param {string} [options.buildId] - Build identifier (git SHA + timestamp). Echoed back in every tool response as `_buildId` so you can confirm which deploy you're hitting.
+ * @param {string} [options.drawioBaseUrl] - The draw.io editor the link for clients without an MCP Apps UI opens (DRAWIO_BASE_URL, see editorLinkBase), added to the CSP's connect and redirect domains. The same value as buildHtml's, which sets "Open in draw.io".
+ * @param {string[]} [options.semanticTypes] - The semantic diagram types create_semantic_diagram offers (default SEMANTIC_TYPES_ON); without any, the tool isn't registered. The engine runs without ELK here, so ER schemas of more than 16 tables go on the grid too, whose search stops at a work limit.
+ * @param {object} [options.uiSession] - The two "does this client render the app" signals, for a server that lives for one request rather than a whole session (both HTTP entries, the Cloudflare Worker and the Node server, build one per request, so it never sees the client's initialize): `declared` is whether the client declared the UI capability at initialize (clientUiState "renders"), `hidden` whether it declared it but is known not to render (clientUiState "hidden"), and the async `markResourceRead()` / `resourceRead()` record and look up that it fetched the app resource. Omitted, both signals come from this server instance, which then has to live as long as the session (the stdio server).
  * @returns {McpServer}
  */
 export function createServer(html, options = {})
 {
   const { domain, xmlReference = "", mermaidReference = "", shapeIndex = null,
-    iconServiceUrl = DEFAULT_ICON_SERVICE_URL, buildId = "unknown" } = options;
-  const server = new McpServer({ name: "drawio-mcp-app", version: "1.0.0" });
+    iconServiceUrl = DEFAULT_ICON_SERVICE_URL, buildId = "unknown", drawioBaseUrl, uiSession = null,
+    semanticTypes = SEMANTIC_TYPES_ON, convertFormats = CONVERT_FORMATS } = options;
+  const linkBase = editorLinkBase(drawioBaseUrl);
+  // The version clients see in serverInfo is the package version, so it moves
+  // with each release instead of drifting from package.json/server.json.
+  const server = new McpServer({ name: "drawio-mcp-app", version: pkg.version });
 
   const resourceUri = "ui://drawio/mcp-app.html";
 
   // Set once this session's client fetches the app resource — see
-  // clientDeclaresUi / appendOpenUrl.
+  // clientUiState / appendOpenUrl.
   let uiResourceRead = false;
+
+  /**
+   * Whether this session's client renders the app (see appendOpenUrl): it
+   * declared the UI capability, or it has fetched the app resource.
+   */
+  async function rendersInline()
+  {
+    if (uiSession == null)
+    {
+      return clientUiStateOf(server) === "renders" || uiResourceRead;
+    }
+
+    return uiSession.declared || uiResourceRead || await uiSession.resourceRead();
+  }
+
+  /** Whether this session's client is known not to show the app. */
+  function hiddenUi()
+  {
+    return uiSession == null ? clientUiStateOf(server) === "hidden" :
+      uiSession.hidden === true;
+  }
+
+  /**
+   * The result of a diagram converted here (shared/convert): the XML after
+   * the passes every XML diagram gets, what was converted, what was left
+   * out, the link for clients without the app and the note on the answer.
+   */
+  async function convertedResult(conversion, format, postLayout, swapNote)
+  {
+    var xml = absolutizeImageUrls(finishDiagramXml(conversion.xml));
+    var payload = { xml: xml, converted: format, _buildId: buildId };
+    // A Mermaid flowchart keeps its ELK layout (postLayout, a flowchart-elk
+    // header, or `layout: elk` or `defaultRenderer: "elk"` in its config):
+    // the viewer lays the converted cells out again
+    // in the flowchart's direction, as it does XML with postLayout. The
+    // other conversions have their own layout.
+    var elk = format === "mermaid" && conversion.type === "flowchart" && (postLayout === "elk" || conversion.elk === true);
+
+    if (elk)
+    {
+      payload.postLayout = "elk";
+      payload.direction = conversion.direction || "vertical";
+    }
+    var content = [{ type: "text", text: JSON.stringify(payload) }];
+
+    if (swapNote != null)
+    {
+      content.push({ type: "text", text: swapNote });
+    }
+
+    content.push({ type: "text", text: convertedNote(format, conversion, elk ? null : postLayout, elk) });
+
+    if (conversion.warnings.length > 0)
+    {
+      content.push({ type: "text", text: "WARNINGS (what the diagram doesn't show as written):\n- " +
+        conversion.warnings.join("\n- ") });
+    }
+
+    var inline = await rendersInline();
+    var hidden = hiddenUi();
+
+    appendOpenUrl(content, inline, hidden, xml, "xml", elk ? "elk" : null, linkBase);
+    appendAnswerNote(content, inline, hidden);
+
+    return { content: content };
+  }
 
   registerAppTool(
     server,
     "create_diagram",
     {
       title: "Create Diagram",
+      // Short on purpose: the references are served by get_drawio_reference.
+      // Appended here they made this description ~55k characters, too long
+      // for clients that index descriptions — VS Code Copilot embeds them in
+      // batches for its tool search, and one oversized description fails the
+      // whole batch, other servers' tools included (jgraph/drawio-mcp#76).
+      // test/tools.test.js caps every description at 2048 characters.
       description:
-        "Creates and displays an interactive draw.io diagram. Accepts either draw.io XML or Mermaid.js syntax — provide exactly one.\n\n" +
-        "**Format decision — this is the first thing to settle before you write anything:** if the diagram type appears on the Mermaid list below, use `mermaid`. Only use `xml` when the diagram type isn't on that list (UI mockups, floorplans, cloud/network/electrical architecture with stencils, hand-placed UML, etc.) or when the user has explicitly asked for draw.io XML.\n\n" +
-        "**Use Mermaid** for the following diagram types (all rendered natively, no upstream mermaid runtime):\n" +
-        "  - flowchart / graph (TD, LR, …)\n" +
-        "  - sequenceDiagram\n" +
-        "  - classDiagram\n" +
-        "  - stateDiagram / stateDiagram-v2\n" +
-        "  - erDiagram\n" +
-        "  - gantt\n" +
-        "  - pie\n" +
-        "  - journey (user-journey)\n" +
-        "  - gitGraph\n" +
-        "  - mindmap\n" +
-        "  - timeline\n" +
-        "  - quadrantChart\n" +
-        "  - xychart-beta\n" +
-        "  - sankey-beta\n" +
-        "  - requirementDiagram\n" +
-        "  - C4Context / C4Container / C4Component\n" +
-        "  - block-beta\n" +
-        "  - architecture-beta\n" +
-        "  - packet-beta\n" +
-        "  - kanban\n" +
-        "  - radar-beta\n" +
-        "  - treemap-beta\n" +
-        "  - treeview-beta (draw.io-specific)\n" +
-        "  - venn (draw.io-specific) — syntax: `venn` then `set A [\"Label\"]` for each set, `union A,B` for declared overlaps (informational), and `text A` / `text A,B` followed by `[\"Region label\"]` for text inside a region. Do NOT use `A AND B[...]` or `A[\"...\"]` shorthand — those lines are ignored.\n" +
-        "  - ishikawa (draw.io-specific)\n" +
-        "  - zenuml\n" +
-        "**Strong default: use Mermaid for every diagram type on that list above.** Mermaid is simpler, more reliable, and the native Mermaid layout handles positioning and routing for you. For a flowchart, state diagram, sequence, ER, class, gantt, gitGraph, mindmap, etc. — reach for the `mermaid` parameter, not `xml`. Do not default to XML for flowcharts.\n\n" +
-        "**Use XML** when the diagram type isn't on the Mermaid list above OR when the user explicitly asks for XML / draw.io format. Typical cases where XML is the right choice:\n" +
-        "- **UI mockups / wireframes / screen designs** — buttons, form fields, sidebars, modal dialogs (`shape=mxgraph.bootstrap.*`, `shape=mxgraph.ios.*`, `shape=mxgraph.android.*`)\n" +
-        "- **Floor plans / seating charts / room layouts** — rooms, doors, furniture (`shape=mxgraph.floorplan.*`)\n" +
-        "- **Cloud architecture** with AWS / Azure / GCP / Kubernetes icons (`shape=mxgraph.aws4.*`, `shape=mxgraph.azure.*`, `shape=mxgraph.gcp2.*`, `shape=mxgraph.kubernetes.*`)\n" +
-        "- **Network topology** with Cisco / Rack / networking shapes (`shape=mxgraph.cisco*.*`, `shape=mxgraph.rack.*`, `shape=mxgraph.networking.*`)\n" +
-        "- **P&ID / electrical / engineering schematics** (`shape=mxgraph.pid2.*`, `shape=mxgraph.electrical.*`, `shape=mxgraph.mscae.*`)\n" +
-        "- **Swimlanes / pools** with custom colors and hand-placed contents\n" +
-        "- **UML class / component / deployment diagrams** where positioning carries meaning\n" +
-        "- **Venn diagrams, quadrant charts, concept maps** with custom regions — anything where hand-placed geometry is the point\n" +
-        "- **Any diagram requiring specific colors, fonts, stencils, or layouts** that Mermaid can't control precisely\n" +
-        "Call `search_shapes` first when you need industry icons (AWS / Azure / Cisco / P&ID / Kubernetes / floorplan / mockup / electrical) or brand logos / pictorial concept icons (e.g. 'react', 'slack', 'shopping cart') to find the correct `style` string for each shape.\n\n" +
-        "---\n\n" +
-        "**XML reasoning discipline (applies ONLY when you chose XML — skip this whole section if you're using Mermaid):** Your job in XML is declaring logical structure — nodes, edges, labels, groupings. Follow these steps in order: (1) **Decide `postLayout` and `routing` FIRST, before writing any XML.** If the XML diagram is a flowchart, state diagram, decision tree, or any directional/hierarchical process diagram (which you should rarely be writing as XML — prefer Mermaid), you MUST pass `postLayout: \"elk\"` (add `direction: \"horizontal\"` when the flow is drawn left-to-right; it defaults to vertical). Omit `postLayout` only when the layout carries hand-crafted meaning (swimlanes, containers, architecture, UML) — the typical reason you chose XML in the first place. When `postLayout` is set, your x/y coordinates only need to express rough direction; ELK re-lays out the vertices. For those hand-placed diagrams where you omit `postLayout`, consider `routing: \"libavoid\"` — it leaves your positions untouched and only routes the edges around the boxes in clean right angles (set it whenever connectors would otherwise overlap or cut through shapes). Treat `postLayout` and `routing` as alternatives: ELK already routes its own edges, so if you set `postLayout: \"elk\"` do NOT also set `routing` (redundant); use `routing` only on a hand-placed layout where you are NOT re-laying-out with ELK. (2) Pick ONE concrete scenario on your first impulse and commit — do not pitch alternatives, do not flip-flop between approaches. (3) Use the rigid grid in the XML reference (`x = col*180 + 40`, `y = row*120 + 40`) without computing spacings, canvas dimensions, or overlap checks. (4) Never add `<Array as=\"points\">` waypoints or `exitX/exitY/entryX/entryY` — when postLayout or routing runs it sets them; otherwise drawio's edge router handles it. (5) Do NOT narrate in your reasoning: no \"building the diagram\", no column enumeration, no coordinate math in prose, no coordinate re-verification after placement. Go straight to XML.\n\n" +
-        "**User preference override — XML only.** If the user expresses a preference for draw.io XML over Mermaid in any phrasing (examples: \"no mermaid\", \"skip mermaid\", \"use xml\", \"I want drawio format\", \"stop using mermaid\", \"give me the xml\", \"native drawio only\", etc.), from that point onward in the conversation you MUST use the `xml` parameter exclusively and MUST NOT use the `mermaid` parameter, even for diagram types where Mermaid would normally be preferable. This preference persists for the remainder of the conversation unless the user clearly reverses it (e.g. \"mermaid is fine again\"). When the preference is active, translate any diagram request — including flowcharts, sequence diagrams, ER diagrams, etc. — directly to well-formed mxGraphModel XML.\n\n" +
-        "When using XML: IMPORTANT — the XML must be well-formed. Do NOT include ANY XML comments (<!-- -->) in the output.\n\n" +
-        xmlReference +
-        (mermaidReference ? "\n\n---\n\n" + mermaidReference : ""),
-      inputSchema:
+        "Send Mermaid, PlantUML or CSV and get back an editable, styled draw.io diagram with an edit link (syntax errors by line), " +
+        "or send draw.io XML you placed. Exactly one.\n\n" +
+        "**Choose the format first.** Use `xml` for diagrams of boxes and lines up to about 30 shapes: flowcharts, pipelines, decision trees, " +
+        "org charts, ER schemas, UML class, state and use case diagrams, mind maps, timelines, architecture, cloud and network diagrams, " +
+        "swimlanes, UI mockups, floor plans and anything with stencils. You place every shape yourself, laid out for the chat view " +
+        "(see the XML reference). Use `mermaid` for sequenceDiagram, gantt, gitGraph, pie, journey, quadrantChart, " +
+        "xychart-beta, sankey-beta, requirementDiagram, C4Context/C4Container/C4Component, block-beta, packet-beta, kanban, " +
+        "radar-beta, treemap-beta, treeView-beta, venn-beta, ishikawa-beta, zenuml, wardley-beta, eventmodeling, and for " +
+        "flowcharts, class and state diagrams of more than about 30 shapes (flowcharts with postLayout elk). " +
+        "Whenever the user asks for draw.io XML or no Mermaid, use XML for the rest of the conversation.\n\n" +
+        "**Call `get_drawio_reference` before your first diagram in a conversation**, once per format, with the format you chose: " +
+        "\"mermaid\" has the syntax for every type, \"xml\" the styles, layout grid, edges, " +
+        "containers, layers and dark mode. For AWS, Azure, GCP and Kubernetes icons write `icon=aws lambda` in the style; " +
+        "call `search_shapes` first for other industry icons (Cisco, P&ID, electrical) or logos.\n\n" +
+        "XML essentials: <mxGraphModel adaptiveColors=\"auto\"><root><mxCell id=\"0\"/><mxCell id=\"1\" parent=\"0\"/>…</root></mxGraphModel>. " +
+        "Every cell has a unique id. Vertices: vertex=\"1\" with <mxGeometry x y width height as=\"geometry\"/>. " +
+        "Edges: edge=\"1\" with source and target and a child <mxGeometry relative=\"1\" as=\"geometry\"/>. " +
+        "Put html=1 in every style and XML-escape HTML in values (&lt; &gt; &amp; &quot;). No XML comments. " +
+        "Don't add waypoints. Place the shapes yourself (no postLayout) and set `routing: \"libavoid\"` only when an edge would otherwise cross a shape.",
+      inputSchema: listedObject(z.object(
       {
         xml: z
           .string()
@@ -6705,30 +14641,48 @@ export function createServer(html, options = {})
           .string()
           .optional()
           .describe(
-            "Mermaid.js diagram definition (e.g. 'graph TD\\n  A-->B'). Supports 26 diagram types — see the tool description for the full list. The diagram is parsed and laid out natively (no upstream mermaid runtime) and converted to draw.io format. Mutually exclusive with 'xml'."
+            "Mermaid.js diagram definition (e.g. 'graph TD\\n  A-->B'). Supports 28 diagram types — see the tool description for the full list. " +
+            (convertFormats.indexOf("mermaid") >= 0 ?
+              "Flowcharts, ER and sequence diagrams are converted on the server into editable draw.io cells, laid out and styled (draw.io's calm theme, with the colors of classDef and style lines), and a syntax error comes back with its line and how to fix it; the other types are converted in the viewer by draw.io's native Mermaid converter (no upstream mermaid runtime)." :
+              "The diagram is parsed and laid out natively (no upstream mermaid runtime) and converted to draw.io format.") +
+            " Mutually exclusive with 'xml'."
           ),
-        postLayout: z
-          .enum(["elk"])
+        plantuml: z
+          .string()
           .optional()
           .describe(
-            "Optional client-side ELK (Eclipse Layout Kernel) layered-flow pass applied after the diagram renders. The only value is `\"elk\"`. Vertices animate (morph) from the positions you supplied to the layered layout — they are **replaced**, so only your edge topology survives. Set it for directional/hierarchical diagrams: flowcharts, process diagrams, state diagrams, decision flows, pipelines, ER/class diagrams with clear parent→child direction. Flow direction (top-down vs left-to-right): for **Mermaid** it is taken from the flowchart code (`flowchart TD/TB` → top-down, `LR/RL` → left-to-right) — do not try to set it here; for **XML** set the optional `direction` field (defaults to top-down).\n" +
+            "PlantUML source from @startuml to @enduml (or the @start…/@end… lines of its type, such as @startmindmap, @startwbs, @startgantt, @startjson, @startyaml, @startsalt or @startnwdiag): sequence, class, activity, state, use case, component, deployment and the other PlantUML diagrams. " +
+            (convertFormats.indexOf("plantuml") >= 0 ?
+              "Sequence and activity diagrams (the new syntax) are converted on the server into editable draw.io cells, laid out and styled, and a syntax error comes back with its line and how to fix it; the other diagrams are converted to draw.io shapes in the viewer, as draw.io's Arrange > Insert > Advanced > PlantUML does (no PlantUML server)." :
+              "Converted to draw.io shapes natively, as draw.io's Arrange > Insert > Advanced > PlantUML does (no PlantUML server).") +
+            " Use it when the user gives you PlantUML or asks for it. Mutually exclusive with the other formats; postLayout, direction and routing don't apply."
+          ),
+        csv: z
+          .string()
+          .optional()
+          .describe(
+            "draw.io CSV, as draw.io's Arrange > Insert > Advanced > CSV imports it: configuration lines starting with # (label, style, identity, parent, connect, width, height, layout, …), then a header line and one line per shape. %column% placeholders take the values of each row, in labels and in styles (e.g. `# style: fillColor=%fill%;`). For org charts and other diagrams made from tabular data the user gives you. " +
+            (convertFormats.indexOf("csv") >= 0 ?
+              "Converted on the server into editable draw.io cells that keep each row's columns as data, laid out and styled, and an error comes back with its line and how to fix it. Layouts: auto, verticaltree, horizontaltree, orgchart, verticalflow, horizontalflow, organic (drawn in layers), none (each row at its left and top columns); circle, `# list` and `# container` go to draw.io's own import in the viewer." :
+              "Layouts: auto, verticaltree, horizontaltree, verticalflow, horizontalflow, organic, circle, none (not orgchart).") +
+            " Mutually exclusive with the other formats; postLayout, direction and routing don't apply."
+          ),
+        postLayout: lenient("postLayout", optionEnum(XML_OPTION_VALUES.postLayout).optional())
+          .describe(
+            "Optional client-side ELK (Eclipse Layout Kernel) layered-flow pass applied after the diagram renders. The only value is `\"elk\"`. Vertices animate (morph) from the positions you supplied to the layered layout — they are **replaced**, so only your edge topology survives. Set it for large Mermaid flowcharts (see below) and for directional XML flows of more than about 30 shapes that you don't lay out yourself; XML you place on the grid (see the XML reference) omits it. Flow direction (top-down vs left-to-right): for **Mermaid** it is taken from the flowchart code (`flowchart TD/TB` → top-down, `LR/RL` → left-to-right) — do not try to set it here; for **XML** set the optional `direction` field (defaults to top-down).\n" +
             "**Omit** for diagrams whose layout carries meaning you hand-crafted: swimlanes/pools, containers, architecture / deployment / network topology with grouped regions, P&ID or circuit schematics, floor plans, UML diagrams with deliberate placement.\n\n" +
             "**For Mermaid flowcharts**, the native parser does its own layout, but it produces cramped or unbalanced output once the diagram has any structural complexity. Request `postLayout: \"elk\"` whenever ANY of the following holds: ≥ ~20 nodes, OR ≥ 3 decision diamonds (`{...}` shapes), OR any feedback/back-edges (an edge that points to an earlier node, e.g. an error path looping back to a retry), OR ≥ 3 distinct endpoints — the flow direction follows the flowchart code, so you never pass `direction` for Mermaid. Skip for simple flowcharts (linear chains, < 20 nodes, no branching/back-edges) and for non-flowchart Mermaid types (sequence, class, ER, sankey, etc. — postLayout doesn't apply)."
           ),
-        direction: z
-          .enum(["vertical", "horizontal"])
-          .optional()
+        direction: lenient("direction", optionEnum(XML_OPTION_VALUES.direction).optional())
           .describe(
             "**XML only** — the flow direction for `postLayout: \"elk\"` on XML diagrams: `vertical` (top-down) or `horizontal` (left-to-right). Defaults to `vertical`. **Ignored for Mermaid**, where direction is read from the flowchart code (`flowchart TD/TB` vs `LR/RL`). Only meaningful together with `postLayout: \"elk\"`."
           ),
-        routing: z
-          .enum(["libavoid"])
-          .optional()
+        routing: lenient("routing", optionEnum(XML_OPTION_VALUES.routing).optional())
           .describe(
-            "**XML only** — optional obstacle-avoiding orthogonal **edge-routing** pass (libavoid). The only value is `\"libavoid\"`. Unlike `postLayout`, this does **not** move any vertices — it keeps your hand-placed coordinates and only recomputes each edge's path so wires run in clean right-angle segments that route *around* the boxes instead of cutting through them. Set it for XML diagrams where you have placed nodes deliberately (architecture, network topology, deployment, swimlanes, UML, floor plans) and want tidy connectors without overlaps — exactly the diagrams where you'd OMIT `postLayout`.\n" +
+            "**XML only** — optional obstacle-avoiding orthogonal **edge-routing** pass (libavoid). The only value is `\"libavoid\"`. Unlike `postLayout`, this does **not** move any vertices — it keeps your hand-placed coordinates and only recomputes the path of each right-angle edge (`edgeStyle=orthogonalEdgeStyle` or `entityRelationEdgeStyle`) so wires run in clean right-angle segments that route *around* the boxes instead of cutting through them; straight and curved lines stay as drawn. Set it for XML diagrams where you have placed nodes deliberately (architecture, deployment, swimlanes, UML class, floor plans) and want tidy connectors without overlaps — exactly the diagrams where you'd OMIT `postLayout`.\n" +
             "draw.io's default router is basic (straight or simple right-angle lines with **no obstacle avoidance** — wires cut straight through any box between the endpoints), so reach for `\"libavoid\"` whenever edges would otherwise cross shapes or you want uniformly clean orthogonal wiring on a layout you placed yourself. Think of `routing` and `postLayout` as **alternatives**: use `routing: \"libavoid\"` to keep your positions and only fix the wires, or `postLayout: \"elk\"` to re-lay-out the vertices — and note ELK already routes its edges decently, so when you use `postLayout` you normally should **not** also set `routing` (the combination is redundant in almost all cases). Do not add `<Array as=\"points\">` waypoints yourself when routing is set; libavoid computes them. **Ignored for Mermaid** (its native/ELK layout already routes)."
           ),
-      },
+      }), false),
       annotations:
       {
         readOnlyHint: true,
@@ -6743,17 +14697,121 @@ export function createServer(html, options = {})
         "openai/toolInvocation/invoked": "Diagram ready.",
       },
     },
-    async function({ xml, mermaid, postLayout, direction, routing })
+    async function({ xml, mermaid, plantuml, csv, postLayout, direction, routing })
     {
       var hasXml = (xml != null && typeof xml === "string" && xml.trim().length > 0);
       var hasMermaid = (mermaid != null && typeof mermaid === "string" && mermaid.trim().length > 0);
+      var hasPlantUml = (plantuml != null && typeof plantuml === "string" && plantuml.trim().length > 0);
+      var hasCsv = (csv != null && typeof csv === "string" && csv.trim().length > 0);
+      var given = [hasXml, hasMermaid, hasPlantUml, hasCsv].filter(Boolean).length;
 
-      if (hasXml === hasMermaid)
+      if (given !== 1)
       {
         return {
-          content: [{ type: "text", text: "Provide exactly one of 'xml' or 'mermaid'. " + (hasXml ? "Both were provided." : "Neither was provided.") }],
+          content: [{ type: "text", text: "Provide exactly one of 'xml', 'mermaid', 'plantuml' or 'csv'. " +
+            (given > 1 ? "More than one was provided." : "None was provided.") }],
           isError: true,
         };
+      }
+
+      // A diagram passed under the other parameter is drawn as what it is:
+      // Mermaid in xml (no draw.io XML in it, and a known Mermaid header),
+      // or draw.io XML in mermaid, PlantUML in either (an @start… line). The
+      // model is told, so it passes the right one next time; the viewer
+      // skips its early render of these and waits for this result.
+      var swapNote = null;
+
+      if ((hasXml || hasMermaid) && isPlantUmlSource(hasXml ? xml : mermaid) &&
+        normalizeDiagramXml(hasXml ? xml : mermaid) == null)
+      {
+        swapNote = "Note: the `" + (hasXml ? "xml" : "mermaid") + "` argument held PlantUML, so it was drawn as PlantUML. " +
+          "Pass PlantUML as `plantuml`.";
+        plantuml = hasXml ? xml : mermaid;
+        hasPlantUml = true;
+        hasXml = false;
+        hasMermaid = false;
+      }
+      else if (hasXml && normalizeDiagramXml(xml) == null && isMermaidSource(xml))
+      {
+        mermaid = xml;
+        hasMermaid = true;
+        hasXml = false;
+        swapNote = "Note: the `xml` argument held Mermaid, so it was drawn as Mermaid. Pass Mermaid as `mermaid`.";
+      }
+      else if (hasMermaid && !isMermaidSource(mermaid) && normalizeDiagramXml(mermaid) != null)
+      {
+        xml = mermaid;
+        hasXml = true;
+        hasMermaid = false;
+        swapNote = "Note: the `mermaid` argument held draw.io XML, so it was drawn as XML. Pass draw.io XML as `xml`.";
+      }
+
+      // Mermaid, PlantUML and CSV: the types shared/convert reads are
+      // converted here into draw.io cells, laid out and styled, and come back
+      // as XML; a syntax error comes back with its line and fix. The other
+      // types are converted in the viewer by draw.io's own converters, as
+      // before (convertedNote says which).
+      var sourceFormat = hasMermaid ? "mermaid" : (hasPlantUml ? "plantuml" : (hasCsv ? "csv" : null));
+      var fallbackNote = null;
+
+      if (sourceFormat != null)
+      {
+        var sourceText = hasMermaid ? mermaid : (hasPlantUml ? plantuml : trimCsv(csv));
+        var sourceProblem = hasPlantUml ? plantUmlProblem(sourceText) : (hasCsv ? csvProblem(sourceText,
+          convertFormats.indexOf("csv") >= 0 && serverConverts("csv", sourceText)) : null);
+
+        if (sourceProblem != null)
+        {
+          return { content: [{ type: "text", text: sourceProblem }], isError: true };
+        }
+
+        if (convertFormats.indexOf(sourceFormat) >= 0)
+        {
+          var conversion = await convertSource(sourceFormat, sourceText);
+
+          if (conversion.error != null)
+          {
+            return { content: [{ type: "text", text: conversion.error }], isError: true };
+          }
+
+          if (conversion.xml != null)
+          {
+            return convertedResult(conversion, sourceFormat, postLayout, swapNote);
+          }
+
+          fallbackNote = convertedNote(sourceFormat, conversion);
+        }
+      }
+
+      // PlantUML and CSV: the viewer converts them, as it does Mermaid. The
+      // pass options are for XML and Mermaid and don't apply.
+      if (hasPlantUml || hasCsv)
+      {
+        var source = hasPlantUml ? plantuml : trimCsv(csv);
+
+        var sourcePayload = hasPlantUml ? { plantuml: source } : { csv: source };
+        sourcePayload._buildId = buildId;
+
+        var sourceContent = [{ type: "text", text: JSON.stringify(sourcePayload) }];
+
+        if (swapNote != null)
+        {
+          sourceContent.push({ type: "text", text: swapNote });
+        }
+
+        if (fallbackNote != null)
+        {
+          sourceContent.push({ type: "text", text: fallbackNote });
+        }
+
+        var sourceInline = await rendersInline();
+        var sourceHidden = hiddenUi();
+
+        appendOpenUrl(sourceContent, sourceInline, sourceHidden, source,
+          hasPlantUml ? "plantuml" : "csv", null, linkBase);
+        appendAnswerNote(sourceContent, sourceInline, sourceHidden);
+
+        return { content: sourceContent };
       }
 
       // Mermaid path: return JSON for client-side conversion
@@ -6765,8 +14823,22 @@ export function createServer(html, options = {})
 
         var mermaidContent = [{ type: "text", text: JSON.stringify(mermaidPayload) }];
 
-        appendOpenUrl(mermaidContent, clientDeclaresUi(server) || uiResourceRead,
-          mermaid, "mermaid", postLayout);
+        if (swapNote != null)
+        {
+          mermaidContent.push({ type: "text", text: swapNote });
+        }
+
+        if (fallbackNote != null)
+        {
+          mermaidContent.push({ type: "text", text: fallbackNote });
+        }
+
+        var mermaidInline = await rendersInline();
+        var mermaidHidden = hiddenUi();
+
+        appendOpenUrl(mermaidContent, mermaidInline, mermaidHidden, mermaid,
+          "mermaid", postLayout, linkBase);
+        appendAnswerNote(mermaidContent, mermaidInline, mermaidHidden);
 
         return { content: mermaidContent };
       }
@@ -6783,17 +14855,32 @@ export function createServer(html, options = {})
         };
       }
 
-      // Repair the model before the payload goes anywhere: edges to the
-      // nearest common ancestor of their terminals (LLM XML parks them on the
-      // layer, which renders fine but lays out wrong — ELK reads an edge in
-      // the frame of the node containing it, so a connector between two cells
-      // inside one container escapes it, jgraph/drawio-mcp#64), a geometry
-      // for edges written without one (they don't render at all), and
-      // containers grown around children they would clip. Same repairs as the
-      // desktop CLI's --normalize; doing them here keeps the layout pass free
-      // of hierarchy side effects, and the open-in-draw.io URL carries the
-      // corrected diagram too.
-      normalizedXml = normalizeDiagram(normalizedXml).xml;
+      // Fix the mechanical slips first, so that the normalizer, the viewer and
+      // the passes get XML they can parse: text around the diagram (a leaked
+      // tool-call tag after it), `<` or a stray `&` in attribute values, a
+      // layer that is its own parent. Pass options the model wrote into the
+      // XML string instead of passing them are recovered, if valid.
+      // Byte-identical on a well-formed diagram (shared/repair-xml.js).
+      var repaired = repairDiagramXml(normalizedXml);
+      var leaked = leakedArguments(repaired.trailing, XML_OPTION_VALUES);
+
+      // Table rows (rows="PK id|FK book_id|…") and role styles (role=step,
+      // decision, …) into the cells and calm-theme styles draw.io draws,
+      // before the passes below see the diagram (shared/diagram-shorthand.js).
+      normalizedXml = expandDiagramShorthand(repaired.xml).xml;
+      postLayout = postLayout || leaked.postLayout;
+      direction = direction || leaked.direction;
+      routing = routing || leaked.routing;
+
+      // Icons by name: `icon=aws lambda` in a vertex style becomes the style
+      // of the official icon (shared/icon-resolver.js), before the passes
+      // below, which treat it like any icon (its label below it gets
+      // labelPerimeter, a VPC group grows around its children).
+      var icons = getIconResolver().applyToXml(normalizedXml);
+
+      normalizedXml = icons.xml;
+
+      normalizedXml = finishDiagramXml(normalizedXml);
 
       var xmlPayload = { xml: absolutizeImageUrls(normalizedXml) };
       if (postLayout) xmlPayload.postLayout = postLayout;
@@ -6807,8 +14894,15 @@ export function createServer(html, options = {})
         { type: "text", text: JSON.stringify(xmlPayload) }
       ];
 
+      if (swapNote != null)
+      {
+        content.push({ type: "text", text: swapNote });
+      }
+
       // Validate and append warnings/errors so the LLM can self-correct
       var validation = validateDiagramXml(normalizedXml);
+
+      validation.warnings = validation.warnings.concat(unresolvedIconWarnings(icons.unresolved));
 
       if (validation.errors.length > 0 || validation.warnings.length > 0)
       {
@@ -6828,19 +14922,108 @@ export function createServer(html, options = {})
       }
 
       // The absolutized XML, so image URLs resolve in the editor too.
-      appendOpenUrl(content, clientDeclaresUi(server) || uiResourceRead,
-        xmlPayload.xml, "xml", postLayout);
+      var inline = await rendersInline();
+      var hidden = hiddenUi();
+
+      appendOpenUrl(content, inline, hidden, xmlPayload.xml,
+        "xml", postLayout, linkBase);
+      appendAnswerNote(content, inline, hidden);
 
       return { content: content };
     }
   );
 
+  // ── create_semantic_diagram (with a semantic type offered, on request) ────
+
+  var semanticOffered = semanticTypes.filter(function(t)
+  {
+    return SEMANTIC_SUPPORTED_TYPES.indexOf(t) >= 0;
+  });
+
+  if (semanticOffered.length > 0)
+  {
+    registerAppTool(
+      server,
+      "create_semantic_diagram",
+      {
+        title: "Create Diagram from a Description",
+        // Built from the types offered (shared/semantic/description.js), as
+        // the schema is: the keys of nodes, edges and groups are there. Taken
+        // only when the user asks for a quick diagram (onRequest).
+        description: describeSemanticTool(semanticOffered, { hints: SEMANTIC_HINTS, onRequest: true }),
+        inputSchema: semanticInputSchema(semanticOffered),
+        annotations:
+        {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        _meta:
+        {
+          ui: { resourceUri },
+          "openai/toolInvocation/invoking": "Creating diagram...",
+          "openai/toolInvocation/invoked": "Diagram ready.",
+        },
+      },
+      async function(args)
+      {
+        // Laid out headless and deterministic (shared/semantic), then the
+        // same passes as create_diagram's XML. The result is the XML, as
+        // create_diagram's, so the viewer draws it and checks its layout as
+        // it does any XML diagram. The size rule applies here because the
+        // model has create_diagram for what is too large.
+        var r = await semanticToXml(args, { hints: SEMANTIC_HINTS, sizeRule: true });
+
+        if (r.error != null)
+        {
+          var failed = [{ type: "text", text: r.error + ((r.tooLarge != null) ? " " + SEMANTIC_TOO_LARGE_NEXT : "") }];
+
+          if (r.warnings.length > 0)
+          {
+            failed.push({ type: "text", text: "WARNINGS:\n- " + r.warnings.join("\n- ") });
+          }
+
+          return { content: failed, isError: true };
+        }
+
+        // described: the viewer tells the model that the diagram was laid
+        // out from its description, and how to change it (modelContextText).
+        // layout: what a change passes back to keep the shapes where they
+        // are (shared/semantic/keep.js); the server stores nothing.
+        var payload = { xml: absolutizeImageUrls(finishDiagramXml(r.xml)), described: true, _buildId: buildId };
+
+        if (r.layout != null)
+        {
+          payload.layout = r.layout;
+        }
+
+        var content = [{ type: "text", text: JSON.stringify(payload) }];
+        var inline = await rendersInline();
+        var hidden = hiddenUi();
+
+        if (r.layout != null)
+        {
+          content.push({ type: "text", text: semanticChangeNote(r.layout) });
+        }
+
+        if (r.warnings.length > 0)
+        {
+          content.push({ type: "text", text: "WARNINGS (what the diagram doesn't show as described):\n- " + r.warnings.join("\n- ") });
+        }
+
+        appendOpenUrl(content, inline, hidden, payload.xml, "xml", null, linkBase, "create_semantic_diagram");
+        appendAnswerNote(content, inline, hidden);
+
+        return { content: content };
+      }
+    );
+  }
+
   // ── search_shapes tool (only registered when shapeIndex is provided) ───────
 
   if (shapeIndex && shapeIndex.length > 0)
   {
-    var tagMap = buildTagMap(shapeIndex);
-
     registerAppTool(
       server,
       "search_shapes",
@@ -6859,7 +15042,7 @@ export function createServer(html, options = {})
           "that are already covered in the XML reference. Also skip if the user asks to " +
           "use basic/simple shapes or says not to search. The style string from the " +
           "results can be used directly in mxCell style attributes.",
-        inputSchema:
+        inputSchema: listedObject(z.object(
         {
           query: z
             .string()
@@ -6872,7 +15055,7 @@ export function createServer(html, options = {})
             .describe(
               "Maximum number of results to return (default: 10, max: 50)"
             ),
-        },
+        }), false),
         // Declaring this obliges the handler to return structuredContent that
         // validates against it — the SDK checks every result. The text block
         // carrying the same JSON stays for clients that ignore it.
@@ -6912,8 +15095,8 @@ export function createServer(html, options = {})
       async function({ query, limit })
       {
         var maxLimit = Math.min(limit || 10, 50);
-        var results = await searchShapesAndIcons(shapeIndex, tagMap, query,
-          maxLimit, { serviceUrl: iconServiceUrl });
+        var results = await searchShapesAndIcons(shapeIndex, getTagMap(shapeIndex),
+          query, maxLimit, { serviceUrl: iconServiceUrl });
 
         if (results.length === 0)
         {
@@ -6931,6 +15114,65 @@ export function createServer(html, options = {})
     );
   }
 
+  // ── get_drawio_reference tool ────────────────────────────────────────────────
+
+  // The references the create_diagram description used to carry (see there).
+  const references =
+  {
+    xml: xmlReference,
+    mermaid: mermaidReference,
+  };
+
+  registerAppTool(
+    server,
+    "get_drawio_reference",
+    {
+      title: "Get draw.io Reference",
+      description:
+        "Returns the draw.io diagram generation reference as Markdown. Format \"xml\": styles, the layout grid, " +
+        "edges, containers, swimlanes, layers, tags, metadata, dark mode, the layout and routing passes, and the " +
+        "well-formedness rules for create_diagram's xml. Format \"mermaid\": the header keyword and syntax hints for " +
+        "every Mermaid type draw.io supports, flowchart styling and the ELK layout. Call it once per format and " +
+        "conversation, before the first diagram in that format; the reference stays valid for the rest of the " +
+        "conversation.",
+      inputSchema: listedObject(z.object(
+      {
+        format: lenient("format", optionEnum(["xml", "mermaid"]))
+          .describe(
+            "Which reference to return: \"xml\" or \"mermaid\", matching the create_diagram parameter you will use."
+          ),
+      }), false),
+      // No outputSchema: structuredContent would repeat the whole reference
+      // beside the text block.
+      annotations:
+      {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      _meta:
+      {
+        "openai/toolInvocation/invoking": "Reading the draw.io reference...",
+        "openai/toolInvocation/invoked": "Reference loaded.",
+      },
+    },
+    async function({ format })
+    {
+      if (!references[format])
+      {
+        return {
+          content: [{ type: "text", text: "The " + format + " reference is not available on this server." }],
+          isError: true,
+        };
+      }
+
+      return {
+        content: [{ type: "text", text: references[format] }],
+      };
+    }
+  );
+
   registerAppResource(
     server,
     "Draw.io Diagram Viewer",
@@ -6939,8 +15181,16 @@ export function createServer(html, options = {})
     async function()
     {
       // Only a client that renders the app fetches its HTML — a second
-      // signal next to the declared capability (see clientDeclaresUi).
+      // signal next to the declared capability (see clientUiState).
       uiResourceRead = true;
+
+      // A per-request server forgets that with the response, so it's kept
+      // for the session — only needed when the declaration doesn't already
+      // say the client renders.
+      if (uiSession != null && !uiSession.declared)
+      {
+        await uiSession.markResourceRead();
+      }
 
       return {
         contents:
@@ -6956,11 +15206,22 @@ export function createServer(html, options = {})
                 ...(domain ? { domain } : {}),
                 csp:
                 {
-                  // icons.diagrams.net: remote icon images referenced by
-                  // search_shapes icon-service results (shape=image styles)
-                  resourceDomains: ["https://viewer.diagrams.net", "https://app.diagrams.net", "https://icons.diagrams.net"],
-                  connectDomains: ["https://viewer.diagrams.net"],
+                  resourceDomains: RESOURCE_DOMAINS,
+                  connectDomains: withEditorOrigin(CONNECT_DOMAINS, linkBase),
                 },
+                // Copy as Image and Copy as SVG: shown only when the host grants it
+                // (hostCapabilities.sandbox.permissions)
+                permissions: { clipboardWrite: {} },
+              },
+              // ChatGPT reads redirect_domains, the targets its
+              // window.openai.openExternal trusts (the viewer's Open in
+              // draw.io and Help links), only from its own key. The other
+              // lists repeat ui.csp, so both keys give the same CSP.
+              "openai/widgetCSP":
+              {
+                resource_domains: RESOURCE_DOMAINS,
+                connect_domains: withEditorOrigin(CONNECT_DOMAINS, linkBase),
+                redirect_domains: withEditorOrigin(REDIRECT_DOMAINS, linkBase),
               },
             },
           },

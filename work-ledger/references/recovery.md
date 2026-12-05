@@ -46,3 +46,11 @@ If the executable is missing, the CLI version or protocol is incompatible, or a 
 Run `migrate plan` first and verify `plan_digest`. For schema 1 or 2, inspect every project/task `from`/`to` path, target collision, affected file digest, and unmanaged-note link risk. For schema 1, 2, or 3, inspect every `child_project_migrations` entry before the schema 4 step. Migration must stop with `MIGRATION_CONFLICT` when a child stores a project different from its parent's project; never silently choose which membership wins.
 
 The schema 4 to schema 5 step is `4->5-knowledge-documents`. It may claim an absent `Work/Knowledge/` directory or one containing no Markdown. Any `.md` file there, including nested or mixed-case suffixes, returns `MIGRATION_CONFLICT` with sorted relative paths and leaves the schema-4 marker and files unchanged. Do not parse, import, re-key, merge, or overwrite those pre-existing notes. Non-Markdown files remain untouched. The schema 5 to 6 step is `5->6-document-knowledge-kind`, and the final schema 6 to 7 step is `6->7-memo-knowledge-kind`; both change only the Vault marker and must preserve every existing Knowledge byte. Apply only the exact forward plan to 7 with request `schema_version: 1`, a fresh operation ID, `to_version: 7`, and the reviewed digest. Never invent a downgrade or rewrite Git history; restore old data through a new commit when necessary.
+
+## Profile contract
+
+Read [profile.md](profile.md) for the explicit show/update contract, schema 8,
+reference multiset validation, confirmation maintenance and private consumption.
+Ordinary schema 7 business operations remain supported. Profile has its own
+revision; it is excluded from snapshot and report evidence. Never edit its file
+directly or treat a failed full read as usable compact context.

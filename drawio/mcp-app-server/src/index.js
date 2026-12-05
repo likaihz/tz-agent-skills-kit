@@ -2,14 +2,20 @@
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { buildHtml, processAppBundle, processMermaidBundle, processElkBundle, createServer } from "./shared.js";
+import { readReference } from "./references.js";
+import { buildHtml, processAppBundle, processMermaidBundle, processElkBundle, createServer, clientUiState, resolveSemanticTypes, resolveConvertFormats } from "./shared.js";
+import { bundleSemanticEngine, VIEWER_GLOBALS } from "./semantic-bundle.js";
 import { resolveIconServiceUrl } from "../../shared/icon-search.js";
 import { libavoidUrls } from "./libavoid-versions.js";
+import { parseAllowedHosts, readAuthToken, parseAllowedOrigins, bearerAuth, originValidation, corsHeaders, securityBanner } from "./http-security.js";
 
 // Build identifier: git SHA + ISO timestamp + "-dirty" if uncommitted
 // changes. Same logic as build-html.js — kept in sync for the Node
@@ -71,7 +77,9 @@ var elkJs = null;
 if (process.env.ELK_PATH)
 {
   elkJs = processElkBundle(fs.readFileSync(path.resolve(process.env.ELK_PATH), "utf-8"));
-  console.log("Inlining local drawio-elk from", process.env.ELK_PATH);
+  // Startup messages go to stderr: with --stdio, stdout is the JSON-RPC
+  // stream, and a line that isn't a message breaks strict clients.
+  console.error("Inlining local drawio-elk from", process.env.ELK_PATH);
 }
 
 var mermaidJs = null;
@@ -79,7 +87,18 @@ var mermaidJs = null;
 if (process.env.MERMAID_PATH)
 {
   mermaidJs = processMermaidBundle(fs.readFileSync(path.resolve(process.env.MERMAID_PATH), "utf-8"));
-  console.log("Inlining local drawio-mermaid from", process.env.MERMAID_PATH);
+  console.error("Inlining local drawio-mermaid from", process.env.MERMAID_PATH);
+}
+
+// drawio-plantuml (the PlantUML converter) is loaded by the viewer from the
+// CDN only when a PlantUML diagram comes in. PLANTUML_PATH inlines a local
+// build instead, e.g. drawio-dev's src/main/webapp/js/plantuml/drawio-plantuml.min.js.
+var plantumlJs = null;
+
+if (process.env.PLANTUML_PATH)
+{
+  plantumlJs = fs.readFileSync(path.resolve(process.env.PLANTUML_PATH), "utf-8");
+  console.error("Inlining local drawio-plantuml from", process.env.PLANTUML_PATH);
 }
 
 // libavoid (obstacle-avoiding edge router, powers the routing: "libavoid"
@@ -95,6 +114,20 @@ if (process.env.MERMAID_PATH)
 // the background instead would leave the once-built stdio HTML permanently
 // unversioned.
 var libavoidScriptUrls = await libavoidUrls();
+
+// Optionally inline a local libavoid build (for testing a routing core or
+// bundle before the draw.io release that ships it). Set LIBAVOID_PATH to a
+// directory with libavoid.min.js and libavoid-routing.js, e.g. drawio-dev's
+// src/main/webapp/js/libavoid-js. The CDN URLs are then not used.
+var libavoidJs = null;
+
+if (process.env.LIBAVOID_PATH)
+{
+  const libavoidDir = path.resolve(process.env.LIBAVOID_PATH);
+  libavoidJs = fs.readFileSync(path.join(libavoidDir, "libavoid.min.js"), "utf-8") + "\n" +
+    fs.readFileSync(path.join(libavoidDir, "libavoid-routing.js"), "utf-8");
+  console.error("Inlining local libavoid from", libavoidDir);
+}
 
 // Optionally inline a local viewer build (for testing GraphViewer changes).
 // Set VIEWER_PATH env var to the path of viewer-static.min.js (or a directory
@@ -118,28 +151,24 @@ if (process.env.VIEWER_PATH)
       viewerJs += "\n" + fs.readFileSync(gvJs, "utf-8");
     }
 
-    console.log("Using local viewer from", viewerPath);
+    console.error("Using local viewer from", viewerPath);
   }
   else
   {
     viewerJs = fs.readFileSync(viewerPath, "utf-8");
-    console.log("Using local viewer from", viewerPath);
+    console.error("Using local viewer from", viewerPath);
   }
 }
 
-// Read the shared XML reference once at startup (single source of truth)
-const xmlReference = fs.readFileSync(
-  path.join(__dirname, "..", "..", "shared", "xml-reference.md"),
-  "utf-8"
-);
+// Read the shared XML reference once at startup (single source of truth),
+// with this server's chat-view sections (see references.js)
+const sharedDir = path.join(__dirname, "..", "..", "shared");
+const xmlReference = readReference(sharedDir, "xml-reference.md", "chat-view-xml.md");
 
-// Same for the Mermaid syntax reference — appended to the create_diagram
-// tool description so the LLM gets concrete per-type syntax hints for
-// every supported Mermaid diagram plus flowchart styling guidance.
-const mermaidReference = fs.readFileSync(
-  path.join(__dirname, "..", "..", "shared", "mermaid-reference.md"),
-  "utf-8"
-);
+// Same for the Mermaid syntax reference — returned by get_drawio_reference
+// so the LLM gets concrete per-type syntax hints for every supported
+// Mermaid diagram plus flowchart styling guidance.
+const mermaidReference = readReference(sharedDir, "mermaid-reference.md", "chat-view-mermaid.md");
 
 // Read the shape search index (optional — skip if not yet generated)
 const shapeIndexPath = path.join(__dirname, "..", "..", "shape-search", "search-index.json");
@@ -148,7 +177,7 @@ var shapeIndex = null;
 if (fs.existsSync(shapeIndexPath))
 {
   shapeIndex = JSON.parse(fs.readFileSync(shapeIndexPath, "utf-8"));
-  console.log("Shape index: " + shapeIndex.length + " shapes");
+  console.error("Shape index: " + shapeIndex.length + " shapes");
 }
 
 // Icon service supplementing sparse search_shapes results. Override with
@@ -156,23 +185,152 @@ if (fs.existsSync(shapeIndexPath))
 // disable icon supplementation entirely).
 const iconServiceUrl = resolveIconServiceUrl(process.env.DRAWIO_ICON_SERVICE_URL);
 
+// The draw.io editor that "Open in draw.io" and the link for clients without
+// an MCP Apps UI open: a self-hosted draw.io instead of app.diagrams.net, as
+// in the tool server. buildHtml throws below unless it is an http(s) URL.
+const drawioBaseUrl = process.env.DRAWIO_BASE_URL;
+
+// The semantic diagram types create_semantic_diagram offers, on request (its
+// description has the model take it only when the user asks for a quick
+// diagram): unset, the ones switched on in shared.js (SEMANTIC_TYPES_ON,
+// flowcharts and swimlanes); DRAWIO_SEMANTIC_TYPES=on the types that passed
+// the blind judgement (the same), a comma-separated list the types it names
+// (er, architecture, network, flowchart, swimlane: to try one, or for the
+// bench), "off" none, so tools/list is create_diagram's alone. With a type
+// offered, the viewer gets the engine for its preview while a description
+// streams in.
+const semanticTypes = resolveSemanticTypes(process.env.DRAWIO_SEMANTIC_TYPES);
+// The formats create_diagram converts into draw.io cells on the server
+// (shared/convert): unset all of them, "off" none (the viewer converts every
+// source with draw.io's own converters, as before), or a comma list of
+// mermaid, plantuml and csv. The viewer previews them with the same
+// conversion, from the engine script.
+const convertFormats = resolveConvertFormats(process.env.DRAWIO_CONVERT);
+const semanticJs = (semanticTypes.length > 0 || convertFormats.length > 0) ?
+  bundleSemanticEngine({ externals: VIEWER_GLOBALS }) : null;
+
+if (semanticTypes.length > 0)
+{
+  console.error("Semantic diagram types: " + semanticTypes.join(", "));
+}
+
+console.error("Converted on the server: " + (convertFormats.length > 0 ? convertFormats.join(", ") : "none"));
+
 // Pre-build the HTML once. The buildId is baked into the HTML so the
 // iframe exposes it via window.__DRAWIO_BUILD (visible in DevTools).
 // `let` — the daily libavoid version check rebuilds it in place (each
 // /mcp request creates its McpServer from the current value).
 let html = buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs,
-  { viewerJs, elkJs, buildId, libavoidUrls: libavoidScriptUrls });
+  { viewerJs, elkJs, buildId, libavoidUrls: libavoidScriptUrls, libavoidJs, drawioBaseUrl, semanticJs, plantumlJs, convertFormats });
+
+// --- Sessions ---
+
+// The HTTP transport is stateless (a server per request), so the server that
+// answers a tools/call never saw the client's initialize. The one thing it
+// needs from it, what the client said about the MCP Apps UI (clientUiState),
+// is written into the session id minted at initialize: the same scheme as the
+// Worker (see mintSessionId in worker.js). Not a credential: a forged id only
+// changes the "open in draw.io" note that client's create_diagram results
+// get. An id without any of the prefixes reads as "not declared".
+const UI_SESSION_PREFIX = "ui-";
+const HIDDEN_SESSION_PREFIX = "hidden-";
+const PLAIN_SESSION_PREFIX = "noui-";
+
+// The other "renders the app" signal: sessions whose client fetched the app
+// resource without declaring the capability, mapped to when that expires. A
+// host that renders fetches the resource again whenever it renders, so the
+// flag only has to bridge the gap between two of its calls. In memory, since
+// the process outlives its sessions; a lost entry only appends the link.
+const UI_RESOURCE_FLAG_TTL = 24 * 60 * 60 * 1000;
+const uiResourceReads = new Map();
+
+function mintSessionId(uiState)
+{
+  const prefix = uiState === "renders" ? UI_SESSION_PREFIX :
+    uiState === "hidden" ? HIDDEN_SESSION_PREFIX : PLAIN_SESSION_PREFIX;
+
+  return prefix + randomUUID();
+}
+
+/**
+ * The `uiSession` option of createServer for a session: the declaration from
+ * the id, the resource flag from uiResourceReads.
+ */
+function uiSessionFor(sessionId)
+{
+  return {
+    declared: sessionId.startsWith(UI_SESSION_PREFIX),
+    hidden: sessionId.startsWith(HIDDEN_SESSION_PREFIX),
+    markResourceRead: async function()
+    {
+      const now = Date.now();
+
+      // Drop expired flags on the way, so the map only holds live sessions
+      for (const [id, expires] of uiResourceReads)
+      {
+        if (expires <= now)
+        {
+          uiResourceReads.delete(id);
+        }
+      }
+
+      uiResourceReads.set(sessionId, now + UI_RESOURCE_FLAG_TTL);
+    },
+    resourceRead: async function()
+    {
+      const expires = uiResourceReads.get(sessionId);
+
+      return expires != null && expires > Date.now();
+    },
+  };
+}
 
 // --- Transport setup ---
 
 async function startStreamableHTTPServer()
 {
   const port = parseInt(process.env.PORT ?? "3001", 10);
+  // Bind address: loopback by default, so a plain `npm start` is not
+  // reachable from the network. The Docker image sets LISTEN=0.0.0.0 (a
+  // container must listen on all its interfaces for -p to work); the host
+  // side of the -p mapping then decides who can reach it.
   const host = process.env.LISTEN ?? "127.0.0.1";
-  const allowedHosts = process.env.ALLOWED_HOSTS
-    ? process.env.ALLOWED_HOSTS.split(",").map(function(h) { return h.trim(); })
-    : undefined;
-  const app = createMcpExpressApp({ host: "0.0.0.0", allowedHosts });
+  // A value that names no hostname stops the server rather than turning the
+  // Host check off
+  const allowedHosts = parseAllowedHosts(process.env.ALLOWED_HOSTS);
+  // Loopback is no auth boundary on a shared machine: any user or process on
+  // it can connect. AUTH_TOKEN / AUTH_TOKEN_FILE (a Docker secret) turn on a
+  // bearer token for /mcp; a setting that would silently leave it off (both
+  // set, an empty token, an unreadable file) stops the server here.
+  const auth = readAuthToken(process.env);
+  // The Origin check against DNS rebinding is always on: requests without an
+  // Origin (MCP clients outside a browser) pass, browser requests only from a
+  // loopback origin unless ALLOWED_ORIGINS lists others.
+  const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+
+  // Host header validation only when ALLOWED_HOSTS is set. Not implied by a
+  // loopback bind (as createMcpExpressApp would) — tunnels such as
+  // cloudflared and Tailscale Funnel connect to localhost but forward their
+  // public hostname in the Host header. The checks come before the body is
+  // parsed, so a refused request costs nothing.
+  const app = express();
+
+  if (allowedHosts)
+  {
+    app.use(hostHeaderValidation(allowedHosts));
+  }
+
+  app.use(originValidation(allowedOrigins));
+  // CORS for the origins that check allows, its preflight answered here:
+  // browsers send that without the token
+  app.use(corsHeaders(allowedOrigins));
+
+  if (auth != null)
+  {
+    app.use("/mcp", bearerAuth(auth.token));
+  }
+
+  app.use(express.json());
 
   // Re-check the libavoid CDN ETags daily and rebuild the HTML when a
   // draw.io release changed them — each /mcp request creates its McpServer
@@ -188,7 +346,7 @@ async function startStreamableHTTPServer()
       {
         libavoidScriptUrls = urls;
         html = buildHtml(appWithDepsJs, pakoDeflateJs, mermaidJs,
-          { viewerJs, elkJs, buildId, libavoidUrls: urls });
+          { viewerJs, elkJs, buildId, libavoidUrls: urls, libavoidJs, drawioBaseUrl, semanticJs, plantumlJs, convertFormats });
         console.log("libavoid CDN versions changed; HTML rebuilt");
       }
     }
@@ -203,20 +361,56 @@ async function startStreamableHTTPServer()
     res.sendFile(faviconPath);
   });
 
+  // Uptime probe for monitors and container health checks
+  app.get("/health", function(req, res)
+  {
+    res.set("Cache-Control", "no-store").type("text/plain").send("ok");
+  });
+
   app.all("/mcp", async function(req, res)
   {
     const method = req.body && req.body.method;
-    const sessionId = (req.headers["mcp-session-id"] || "").slice(0, 8);
+    const messages = Array.isArray(req.body) ? req.body : [req.body];
+    const init = req.method === "POST" ? messages.find(isInitializeRequest) : undefined;
+
+    // The session this request belongs to: minted for an initialize and sent
+    // back in Mcp-Session-Id (the stateless transport sends none of its own,
+    // and checks none), taken from the header otherwise.
+    let session = null;
+
+    if (init != null)
+    {
+      session = mintSessionId(clientUiState(init.params.capabilities, init.params.clientInfo));
+      res.setHeader("Mcp-Session-Id", session);
+    }
+    else if (req.headers["mcp-session-id"])
+    {
+      session = req.headers["mcp-session-id"];
+    }
+
+    const sessionLabel = (session || "").slice(0, 13);
     const start = Date.now();
-    console.log(`[req] ${req.method} method=${method || "(none)"} session=${sessionId} accept=${req.headers["accept"] || ""}`);
+    console.log(`[req] ${req.method} method=${method || "(none)"} session=${sessionLabel} accept=${req.headers["accept"] || ""}`);
 
     res.on("finish", function()
     {
       const elapsed = Date.now() - start;
-      console.log(`[res] method=${method || "(none)"} session=${sessionId} status=${res.statusCode} ${elapsed}ms`);
+      console.log(`[res] method=${method || "(none)"} session=${sessionLabel} status=${res.statusCode} ${elapsed}ms`);
     });
 
-    const server = createServer(html, { domain: process.env.DOMAIN, xmlReference, mermaidReference, shapeIndex, iconServiceUrl, buildId });
+    const server = createServer(html,
+    {
+      domain: process.env.DOMAIN,
+      xmlReference,
+      mermaidReference,
+      shapeIndex,
+      iconServiceUrl,
+      buildId,
+      drawioBaseUrl,
+      semanticTypes,
+      convertFormats,
+      uiSession: session != null ? uiSessionFor(session) : null,
+    });
 
     const transport = new StreamableHTTPServerTransport(
     {
@@ -250,9 +444,13 @@ async function startStreamableHTTPServer()
     }
   });
 
-  const httpServer = app.listen(port, function()
+  const httpServer = app.listen(port, host, function()
   {
-    console.log(`MCP App server listening on http://${host}:${port}/mcp`);
+    // What protects the server, before any client connects (never the token)
+    const banner = securityBanner({ host, port: httpServer.address().port, auth, allowedHosts, allowedOrigins });
+
+    banner.lines.forEach(function(line) { console.log(line); });
+    banner.warnings.forEach(function(line) { console.warn(line); });
   });
 
   const shutdown = function()
@@ -268,7 +466,7 @@ async function startStreamableHTTPServer()
 
 async function startStdioServer()
 {
-  await createServer(html, { domain: process.env.DOMAIN, xmlReference, mermaidReference, shapeIndex, iconServiceUrl, buildId }).connect(new StdioServerTransport());
+  await createServer(html, { domain: process.env.DOMAIN, xmlReference, mermaidReference, shapeIndex, iconServiceUrl, buildId, drawioBaseUrl, semanticTypes, convertFormats }).connect(new StdioServerTransport());
 }
 
 async function main()

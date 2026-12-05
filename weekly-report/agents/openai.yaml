@@ -1,4 +1,4 @@
 interface:
   display_name: "Weekly Report"
   short_description: "Create structured, evidence-backed weekly reports"
-  default_prompt: "Use $weekly-report to write a three-part weekly report with a one-sentence summary, structured progress, and evidence-backed reflections."
+  default_prompt: "Use $weekly-report for evidence-backed weekly reporting from audience facts, without automatically reading private Profile."
