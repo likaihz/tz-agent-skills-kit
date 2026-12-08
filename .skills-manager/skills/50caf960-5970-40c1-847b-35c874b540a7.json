@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "50caf960-5970-40c1-847b-35c874b540a7",
+  "path": "unslop",
+  "path_key": "unslop",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "heydamir/unslop/unslop",
+    "subpath": "skills/unslop",
+    "branch": null
+  }
+}
